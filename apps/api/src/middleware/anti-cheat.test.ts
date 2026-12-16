@@ -287,6 +287,26 @@ describe("anti-cheat middleware", () => {
       );
     });
 
+    it("tracks IPv6 clients from the same /64 under one fingerprint key for collision detection", async () => {
+      const actual = await vi.importActual<typeof import("../lib/fingerprint")>(
+        "../lib/fingerprint"
+      );
+      (computeFingerprint as any).mockImplementation(actual.computeFingerprint);
+      (redis.scard as any).mockResolvedValue(1);
+
+      req.ip = "2001:db8:abcd:ef12::1";
+      req.user = { sub: "user-a" };
+      await validateDeviceFingerprint(req, res, next);
+      req.ip = "2001:db8:abcd:ef12:aaaa:bbbb:cccc:dddd";
+      req.user = { sub: "user-b" };
+      await validateDeviceFingerprint(req, res, next);
+
+      const keys = (redis.sadd as any).mock.calls.map((call: unknown[]) => call[0]);
+      expect(keys).toHaveLength(2);
+      expect(keys[0]).toBe(keys[1]);
+      expect(keys[0]).toMatch(/^fp:[0-9a-f]{64}:accounts$/);
+    });
+
     it("calls next without checking Redis when there is no authenticated user", async () => {
       req.user = undefined;
 

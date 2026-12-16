@@ -102,6 +102,7 @@ describe("GET /admin/queue-stats", () => {
       "referral-bonus",
       "session-timeout",
       "archive",
+      "leaderboard-refresh",
     ]);
     expect(response.body.queues.payout).toEqual({
       waiting: 1,
@@ -111,8 +112,37 @@ describe("GET /admin/queue-stats", () => {
       delayed: 5,
       lag: 250,
     });
-    expect(mocks.getJobCounts).toHaveBeenCalledTimes(6);
-    expect(mocks.getJobLogs).toHaveBeenCalledTimes(6);
+    expect(mocks.getJobCounts).toHaveBeenCalledTimes(7);
+    expect(mocks.getJobLogs).toHaveBeenCalledTimes(7);
+  });
+
+  it("includes leaderboard-refresh counts", async () => {
+    const response = await request(createApp()).get("/admin/queue-stats");
+    expect(response.status).toBe(200);
+    expect(response.body.queues["leaderboard-refresh"]).toEqual({
+      waiting: 1,
+      active: 2,
+      completed: 3,
+      failed: 4,
+      delayed: 5,
+      lag: 250,
+    });
+  });
+
+  it("marks leaderboard-refresh unavailable without failing the other queues", async () => {
+    // leaderboard-refresh is the 7th (last) queue polled.
+    mocks.getJobCounts
+      .mockResolvedValueOnce({ waiting: 1 })
+      .mockResolvedValueOnce({ waiting: 1 })
+      .mockResolvedValueOnce({ waiting: 1 })
+      .mockResolvedValueOnce({ waiting: 1 })
+      .mockResolvedValueOnce({ waiting: 1 })
+      .mockResolvedValueOnce({ waiting: 1 })
+      .mockRejectedValueOnce(new Error("Redis unavailable"));
+    const response = await request(createApp()).get("/admin/queue-stats");
+    expect(response.status).toBe(200);
+    expect(response.body.queues["leaderboard-refresh"]).toEqual({ error: "unavailable" });
+    expect(response.body.queues.payout.waiting).toBe(1);
   });
 
   it("marks only an unreachable queue as unavailable", async () => {

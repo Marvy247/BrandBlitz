@@ -12,6 +12,7 @@ import { gdprErasureQueue } from "../../queues/gdpr-erasure.queue";
 import { referralBonusQueue } from "../../queues/referral-bonus.queue";
 import { sessionTimeoutQueue } from "../../queues/session-timeout.queue";
 import { archiveQueue } from "../../queues/archive.queue";
+import { leaderboardRefreshQueue } from "../../queues/leaderboard-refresh.queue";
 import { withCoalescing } from "../../lib/cache";
 
 const router = Router();
@@ -25,6 +26,7 @@ const queues: Record<string, Queue> = {
   "referral-bonus": referralBonusQueue,
   "session-timeout": sessionTimeoutQueue,
   archive: archiveQueue,
+  "leaderboard-refresh": leaderboardRefreshQueue,
 };
 
 /**
