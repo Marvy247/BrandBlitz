@@ -7,6 +7,10 @@ import adminRouter from "./admin";
 const mocks = vi.hoisted(() => ({
   user: { sub: "admin-1", role: "admin" } as { sub: string; role: string } | null,
   query: vi.fn(),
+  getStuckPayouts: vi.fn(),
+  updatePayoutFeeBumpStatus: vi.fn(),
+  feeBumpTransaction: vi.fn(),
+  metricInc: vi.fn(),
 }));
 
 vi.mock("../middleware/authenticate", () => ({
@@ -20,10 +24,23 @@ vi.mock("../db/index", () => ({ query: mocks.query }));
 vi.mock("../db/queries/challenges", () => ({ getArchivedChallengeById: vi.fn() }));
 vi.mock("../db/queries/config", () => ({ setConfig: vi.fn() }));
 vi.mock("../queues/league.queue", () => ({ ensureLeagueRepeatableJobs: vi.fn() }));
-vi.mock("../lib/config", () => ({ config: { NODE_ENV: "test" } }));
+vi.mock("../db/queries/payouts", () => ({
+  getStuckPayouts: mocks.getStuckPayouts,
+  updatePayoutFeeBumpStatus: mocks.updatePayoutFeeBumpStatus,
+}));
+vi.mock("@brandblitz/stellar", () => ({ feeBumpTransaction: mocks.feeBumpTransaction }));
+vi.mock("../lib/metrics", () => ({ metrics: { inc: mocks.metricInc } }));
+vi.mock("../lib/config", () => ({
+  config: {
+    NODE_ENV: "test",
+    HOT_WALLET_SECRET: "STEST",
+    STELLAR_NETWORK: "testnet",
+  },
+}));
 
 function createApp() {
   const app = express();
+  app.use(express.json());
   app.use("/admin", adminRouter);
   app.use(errorHandler);
   return app;
@@ -104,5 +121,51 @@ describe("GET /admin/users", () => {
 
     expect(response.status).toBe(403);
     expect(mocks.query).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /admin/payouts/fee-bump-recovery", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.user = { sub: "admin-1", role: "admin" };
+  });
+
+  it("recovers a stuck payout and records the bumped transaction", async () => {
+    mocks.getStuckPayouts.mockResolvedValueOnce([
+      {
+        id: "payout-1",
+        tx_hash: "original-hash",
+        fee_bump_attempts: 0,
+      },
+    ]);
+    mocks.feeBumpTransaction.mockResolvedValueOnce({
+      txHash: "original-hash",
+      feeBumpHash: "fee-bump-hash",
+    });
+
+    const response = await request(createApp())
+      .post("/admin/payouts/fee-bump-recovery")
+      .send({ limit: 10 });
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ attempted: 1, recovered: 1, failed: 0, skipped: 0 });
+    expect(mocks.getStuckPayouts).toHaveBeenCalledWith(10);
+    expect(mocks.feeBumpTransaction).toHaveBeenCalledWith("original-hash", 200, "STEST", "testnet");
+    expect(mocks.updatePayoutFeeBumpStatus).toHaveBeenNthCalledWith(
+      1,
+      "payout-1",
+      "fee_bump_pending",
+      200,
+      "original-hash"
+    );
+    expect(mocks.updatePayoutFeeBumpStatus).toHaveBeenNthCalledWith(
+      2,
+      "payout-1",
+      "completed",
+      200,
+      "original-hash",
+      "fee-bump-hash"
+    );
+    expect(mocks.metricInc).toHaveBeenCalledWith("payout.fee_bump.success_total");
   });
 });

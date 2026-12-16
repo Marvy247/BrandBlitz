@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   generateChallengeQuestions: vi.fn(),
   insertChallengeQuestions: vi.fn(),
   generateDepositMemo: vi.fn(),
+  getBrandMemberRole: vi.fn(),
 }));
 
 vi.mock("../middleware/authenticate", () => ({
@@ -53,11 +54,19 @@ vi.mock("../db/queries/brands", () => ({
   getPublicBrands: vi.fn(),
   getBrandMetaById: vi.fn(),
   getActiveDistractorBrands: mocks.getActiveDistractorBrands,
+  getRecentDistractorBrands: mocks.getActiveDistractorBrands,
   toBrandApi: (brand: unknown) => brand,
   toPublicBrandApi: (brand: unknown) => brand,
   updateBrand: vi.fn(),
   deleteBrand: vi.fn(),
   getBrandChallengeStats: vi.fn(),
+}));
+vi.mock("../db/queries/brand-members", () => ({
+  getBrandMemberRole: mocks.getBrandMemberRole,
+  hasRequiredBrandRole: vi.fn(() => true),
+  getBrandMembers: vi.fn(),
+  addBrandMember: vi.fn(),
+  removeBrandMember: vi.fn(),
 }));
 vi.mock("../db/queries/analytics", () => ({
   getBrandAnalytics: vi.fn(),
@@ -127,7 +136,11 @@ describe("POST /brands/challenges", () => {
       id: brandId,
       owner_user_id: "owner-1",
       name: "Acme",
+      tagline: "Built for better work",
+      usp: "The fastest workflow in its class",
+      product_image_keys: ["product.png"],
     });
+    mocks.getBrandMemberRole.mockResolvedValue("owner");
     mocks.getActiveDistractorBrands.mockResolvedValue([]);
     mocks.generateChallengeQuestions.mockReturnValue([]);
     mocks.generateDepositMemo
@@ -169,6 +182,9 @@ describe("POST /brands/challenges", () => {
   });
 
   it("creates a pending-deposit challenge with a Stellar-compatible text memo", async () => {
+    const generatedQuestions = [{ round: 1 }, { round: 2 }, { round: 3 }];
+    mocks.generateChallengeQuestions.mockReturnValueOnce(generatedQuestions);
+
     const response = await request(createApp()).post("/brands/challenges").send(validBody);
 
     expect(response.status).toBe(201);
@@ -188,7 +204,28 @@ describe("POST /brands/challenges", () => {
         poolAmountUsdc: "100",
       })
     );
-    expect(mocks.insertChallengeQuestions).toHaveBeenCalledWith([]);
+    expect(mocks.insertChallengeQuestions).toHaveBeenCalledWith(generatedQuestions);
+  });
+
+  it("rejects challenge creation when the brand is missing question-round data", async () => {
+    mocks.getBrandById.mockResolvedValueOnce({
+      id: brandId,
+      owner_user_id: "owner-1",
+      name: "Acme",
+      tagline: "Built for better work",
+      usp: null,
+      product_image_keys: ["product.png"],
+    });
+
+    const response = await request(createApp()).post("/brands/challenges").send(validBody);
+
+    expect(response.status).toBe(422);
+    expect(response.body).toMatchObject({
+      code: "INCOMPLETE_BRAND_QUESTION_DATA",
+      error: expect.stringContaining("usp"),
+    });
+    expect(mocks.createChallenge).not.toHaveBeenCalled();
+    expect(mocks.generateChallengeQuestions).not.toHaveBeenCalled();
   });
 
   it("uses unique memo values for sequential challenge creations", async () => {

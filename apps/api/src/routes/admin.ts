@@ -10,7 +10,8 @@ import { createError } from "../middleware/error";
 import { logger } from "../lib/logger";
 import { DLQ_QUEUES, DLQ_SOURCE_QUEUES, type DeadLetterPayload } from "../queues/dlq";
 import { feeBumpTransaction } from "@brandblitz/stellar";
-import { updatePayoutFeeBumpStatus } from "../db/queries/payouts";
+import { getStuckPayouts, updatePayoutFeeBumpStatus } from "../db/queries/payouts";
+import { metrics } from "../lib/metrics";
 import { config } from "../lib/config";
 import { pool, query } from "../db/index";
 import { sessionTimeoutQueue } from "../queues/session-timeout.queue";
@@ -19,6 +20,78 @@ const router = Router();
 
 router.use(authenticate);
 router.use(requireAdmin);
+
+const FeeBumpRecoverySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(50).default(50),
+});
+
+/**
+ * POST /admin/payouts/fee-bump-recovery
+ * Retry failed Stellar payouts with fee-bump envelopes.
+ */
+router.post("/payouts/fee-bump-recovery", async (req, res) => {
+  const { limit } = FeeBumpRecoverySchema.parse(req.body ?? {});
+  const payouts = await getStuckPayouts(limit);
+  const results: Array<{ payoutId: string; status: "completed" | "failed" | "skipped" }> = [];
+
+  for (const payout of payouts) {
+    if (!payout.tx_hash) {
+      logger.warn("Skipping fee-bump recovery without an original transaction hash", {
+        payoutId: payout.id,
+      });
+      metrics.inc("payout.fee_bump.skipped_total", { reason: "missing_tx_hash" });
+      results.push({ payoutId: payout.id, status: "skipped" });
+      continue;
+    }
+
+    const maxFeeStroops = Math.min(5_000, 200 * 2 ** payout.fee_bump_attempts);
+    await updatePayoutFeeBumpStatus(payout.id, "fee_bump_pending", maxFeeStroops, payout.tx_hash);
+    logger.info("Attempting payout fee-bump recovery", {
+      payoutId: payout.id,
+      attempt: payout.fee_bump_attempts + 1,
+      maxFeeStroops,
+    });
+    metrics.inc("payout.fee_bump.attempt_total");
+
+    try {
+      const bumped = await feeBumpTransaction(
+        payout.tx_hash,
+        maxFeeStroops,
+        config.HOT_WALLET_SECRET,
+        config.STELLAR_NETWORK
+      );
+      await updatePayoutFeeBumpStatus(
+        payout.id,
+        "completed",
+        maxFeeStroops,
+        payout.tx_hash,
+        bumped.feeBumpHash
+      );
+      logger.info("Payout fee-bump recovery completed", {
+        payoutId: payout.id,
+        feeBumpTxHash: bumped.feeBumpHash,
+      });
+      metrics.inc("payout.fee_bump.success_total");
+      results.push({ payoutId: payout.id, status: "completed" });
+    } catch (error) {
+      await updatePayoutFeeBumpStatus(payout.id, "fee_bump_failed", maxFeeStroops, payout.tx_hash);
+      logger.error("Payout fee-bump recovery failed", {
+        payoutId: payout.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      metrics.inc("payout.fee_bump.failure_total");
+      results.push({ payoutId: payout.id, status: "failed" });
+    }
+  }
+
+  res.json({
+    attempted: results.filter((result) => result.status !== "skipped").length,
+    recovered: results.filter((result) => result.status === "completed").length,
+    failed: results.filter((result) => result.status === "failed").length,
+    skipped: results.filter((result) => result.status === "skipped").length,
+    results,
+  });
+});
 
 const ListUsersQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(25),

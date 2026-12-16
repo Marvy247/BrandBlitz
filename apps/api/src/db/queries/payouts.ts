@@ -136,17 +136,20 @@ export async function updatePayoutFeeBumpStatus(
   payoutId: string,
   status: "fee_bump_pending" | "fee_bump_failed" | "completed",
   feeBumpMaxFee: number,
-  originalTxHash?: string
+  originalTxHash?: string,
+  feeBumpTxHash?: string
 ): Promise<void> {
   await query(
     `UPDATE payouts
      SET status = $2,
-         fee_bump_attempts = fee_bump_attempts + 1,
+         fee_bump_attempts = fee_bump_attempts +
+           CASE WHEN $2 = 'fee_bump_pending' THEN 1 ELSE 0 END,
          fee_bump_max_fee_stroops = $3,
          original_tx_hash = COALESCE(original_tx_hash, $4),
+         tx_hash = COALESCE($5, tx_hash),
          updated_at = NOW()
      WHERE id = $1`,
-    [payoutId, status, feeBumpMaxFee, originalTxHash]
+    [payoutId, status, feeBumpMaxFee, originalTxHash, feeBumpTxHash]
   );
 }
 

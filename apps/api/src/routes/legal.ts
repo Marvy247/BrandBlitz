@@ -66,6 +66,13 @@ router.get("/:type/:version", async (req, res) => {
 router.post("/accept", authenticate, async (req, res) => {
   const { type, version } = AcceptSchema.parse(req.body);
 
+  const document = await getLegalDocumentByVersion(type, version);
+  if (!document) {
+    throw createError("Legal document version not found", 404, "LEGAL_VERSION_NOT_FOUND");
+  }
+
+  // Only the current published version is acceptable. Historical documents remain readable
+  // through GET /legal/:type/:version, but cannot satisfy the current consent requirement.
   const current = await getCurrentLegalDocument(type);
   if (current && current.version !== version) {
     throw createError(
