@@ -445,6 +445,115 @@ router.post("/users/:id/suspend", async (req, res) => {
   }
 });
 
+// ── Dead-letter queue inspection / replay ──────────────────────────────────
+
+const DLQ_LIST_STATES = ["waiting", "active", "completed", "failed", "delayed"] as const;
+
+const DlqListQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+
+function getDlq(queueName: string) {
+  const dlq = Object.prototype.hasOwnProperty.call(DLQ_QUEUES, queueName)
+    ? DLQ_QUEUES[queueName]
+    : undefined;
+  const source = Object.prototype.hasOwnProperty.call(DLQ_SOURCE_QUEUES, queueName)
+    ? DLQ_SOURCE_QUEUES[queueName]
+    : undefined;
+  if (!dlq || !source) {
+    throw createError(`Unknown dead-letter queue '${queueName}'`, 404, "DLQ_NOT_FOUND");
+  }
+  return { dlq, source };
+}
+
+/**
+ * GET /admin/dlq/:queueName
+ * List dead-lettered jobs (newest first) so operators can inspect stuck
+ * payouts / referral bonuses / league jobs.
+ */
+router.get("/dlq/:queueName", async (req, res) => {
+  const { dlq } = getDlq(req.params.queueName);
+  const { limit } = DlqListQuerySchema.parse(req.query);
+
+  const jobs = await dlq.getJobs([...DLQ_LIST_STATES], 0, limit - 1, false);
+  res.set("Cache-Control", "no-store");
+  res.json({
+    queue: req.params.queueName,
+    jobs: jobs
+      .filter((job) => job != null)
+      .map((job) => {
+        const payload = job.data as DeadLetterPayload;
+        return {
+          id: String(job.id),
+          name: job.name,
+          timestamp: job.timestamp ? new Date(job.timestamp).toISOString() : null,
+          payload,
+        };
+      }),
+  });
+});
+
+/**
+ * POST /admin/dlq/:queueName/:jobId/replay
+ * Re-add a dead-lettered job's original payload to its source queue, then
+ * remove it from the DLQ. Every replay is audit logged.
+ */
+router.post("/dlq/:queueName/:jobId/replay", async (req, res) => {
+  const { dlq, source } = getDlq(req.params.queueName);
+  const { jobId } = z.object({ jobId: z.string().min(1).max(200) }).parse(req.params);
+
+  const job = await dlq.getJob(jobId);
+  if (!job) {
+    throw createError("Dead-lettered job not found", 404, "JOB_NOT_FOUND");
+  }
+
+  const payload = job.data as DeadLetterPayload;
+  const replayed = await source.add(payload.jobName ?? job.name, payload.data);
+
+  await query(
+    `INSERT INTO audit_log (actor_id, action, entity, entity_key, after)
+     VALUES ($1, 'dlq_job_replay', 'queue_job', $2, $3::jsonb)`,
+    [
+      req.user!.sub,
+      jobId,
+      JSON.stringify({
+        dlq: req.params.queueName,
+        sourceQueue: source.name,
+        dlqJobId: jobId,
+        replayedJobId: replayed.id ?? null,
+        originalJobId: payload.originalJobId ?? null,
+        jobName: payload.jobName,
+      }),
+    ]
+  );
+
+  try {
+    await job.remove();
+  } catch (err) {
+    logger.warn("Replayed DLQ job could not be removed from the DLQ", {
+      dlq: req.params.queueName,
+      jobId,
+      error: (err as Error).message,
+    });
+  }
+
+  logger.info("Dead-lettered job replayed by admin", {
+    dlq: req.params.queueName,
+    sourceQueue: source.name,
+    jobId,
+    replayedJobId: replayed.id,
+    adminId: req.user!.sub,
+  });
+
+  res.json({
+    success: true,
+    queue: req.params.queueName,
+    sourceQueue: source.name,
+    jobId,
+    replayedJobId: replayed.id ?? null,
+  });
+});
+
 /**
  * GET /admin/brands/:id/webhooks/deliveries
  * Admin route to view brand webhook delivery status and history.

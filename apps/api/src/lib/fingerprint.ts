@@ -1,4 +1,5 @@
 import { createHash } from "crypto";
+import { ipNetworkPrefix } from "./ip";
 
 export function computeFingerprint(params: {
   visitorId: string | undefined;
@@ -10,12 +11,12 @@ export function computeFingerprint(params: {
 
   // Combine both client-supplied IDs — rotating just one doesn't escape the fingerprint
   const clientSig = `${visitorId ?? ""}|${deviceId ?? ""}`;
-  // 24-bit prefix collapses NAT siblings without exposing the full address
-  const ip24 = ip ? ip.split(".").slice(0, 3).join(".") : "";
+  // Network prefix (IPv4 /24, IPv6 /64) collapses NAT siblings without exposing the full address
+  const ipPrefix = ipNetworkPrefix(ip);
   const uaHash = createHash("sha256")
     .update(userAgent ?? "")
     .digest("hex")
     .slice(0, 8);
 
-  return createHash("sha256").update(`${clientSig}:${ip24}:${uaHash}`).digest("hex");
+  return createHash("sha256").update(`${clientSig}:${ipPrefix}:${uaHash}`).digest("hex");
 }

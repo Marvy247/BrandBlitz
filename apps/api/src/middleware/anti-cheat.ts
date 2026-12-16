@@ -277,7 +277,7 @@ export async function enforceOneSessionPerChallenge(
 
 /**
  * Anti-cheat Layer 2 — stable device fingerprint check.
- * Derives a server-side fingerprint from (visitorId | deviceId) + IP /24 + UA hash.
+ * Derives a server-side fingerprint from (visitorId | deviceId) + IP prefix (IPv4 /24, IPv6 /64) + UA hash.
  * Rejects sessions when the fingerprint is shared by >2 accounts in 24 h.
  */
 export async function validateDeviceFingerprint(
