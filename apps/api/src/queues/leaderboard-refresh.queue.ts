@@ -3,6 +3,7 @@ import { redis } from "../lib/redis";
 import { query } from "../db";
 import { logger } from "../lib/logger";
 import { metrics } from "../lib/metrics";
+import { forwardToDlq, leaderboardRefreshDlqQueue } from "./dlq";
 
 export const leaderboardRefreshJobOptions = {
   attempts: 3,
@@ -60,6 +61,12 @@ export function createLeaderboardRefreshWorker(
       jobId: job?.id,
       error: err.message,
       attempts: job?.attemptsMade,
+    });
+    void forwardToDlq(leaderboardRefreshDlqQueue, job, err).catch((dlqErr) => {
+      logger.error("Failed to forward leaderboard-refresh job to DLQ", {
+        jobId: job?.id,
+        error: (dlqErr as Error).message,
+      });
     });
   });
 

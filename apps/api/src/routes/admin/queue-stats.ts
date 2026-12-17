@@ -13,6 +13,16 @@ import { referralBonusQueue } from "../../queues/referral-bonus.queue";
 import { sessionTimeoutQueue } from "../../queues/session-timeout.queue";
 import { archiveQueue } from "../../queues/archive.queue";
 import { leaderboardRefreshQueue } from "../../queues/leaderboard-refresh.queue";
+import {
+  archiveDlqQueue,
+  gdprErasureDlqQueue,
+  leaderboardRefreshDlqQueue,
+  sessionTimeoutDlqQueue,
+  payoutDlqQueue,
+  referralBonusDlqQueue,
+  leagueDlqQueue,
+  recurringChallengesDlqQueue,
+} from "../../queues/dlq";
 import { withCoalescing } from "../../lib/cache";
 
 const router = Router();
@@ -27,6 +37,16 @@ const queues: Record<string, Queue> = {
   "session-timeout": sessionTimeoutQueue,
   archive: archiveQueue,
   "leaderboard-refresh": leaderboardRefreshQueue,
+  // DLQ inspection: all dead-letter queues are surfaced so operators can
+  // monitor permanently-failed jobs without dropping into BullMQ CLI (#734).
+  "payout-dlq": payoutDlqQueue,
+  "referral-bonus-dlq": referralBonusDlqQueue,
+  "league-dlq": leagueDlqQueue,
+  "recurring-challenges-dlq": recurringChallengesDlqQueue,
+  "archive-dlq": archiveDlqQueue,
+  "gdpr-erasure-dlq": gdprErasureDlqQueue,
+  "leaderboard-refresh-dlq": leaderboardRefreshDlqQueue,
+  "session-timeout-dlq": sessionTimeoutDlqQueue,
 };
 
 /**

@@ -1,3 +1,5 @@
+import { query } from "../db";
+import { logger } from "../lib/logger";
 import { metrics } from "../lib/metrics";
 import { dispatchNotification } from "./notifications";
 import {
@@ -10,6 +12,14 @@ import {
 
 const STREAK_MILESTONES = [3, 7, 14, 30] as const;
 const NOTIFICATION_MILESTONES = new Set([7, 30, 100]);
+
+/**
+ * A user who misses exactly STREAK_FREEZE_DAYS calendar days (i.e. their
+ * last-play day is exactly STREAK_FREEZE_DAYS behind today) is in the
+ * freeze grace-period: their streak is preserved and streak_frozen is true.
+ * Missing more than STREAK_FREEZE_DAYS days breaks the streak normally.
+ * Currently set to 1 — one missed day is forgiven before the streak resets.
+ */
 const STREAK_FREEZE_DAYS = 1;
 
 export interface StreakResponse {
@@ -45,7 +55,21 @@ export async function updateStreak(userId: string, now = new Date()): Promise<St
     return current;
   }
 
-  const newStreak = lastPlayDay && dayDiff(lastPlayDay, today) === 1 ? current.streak + 1 : 1;
+  const diff = lastPlayDay ? dayDiff(lastPlayDay, today) : null;
+
+  // A diff of 1 means consecutive days — normal streak increment.
+  // A diff within [1, STREAK_FREEZE_DAYS + 1] means the user is within the
+  // freeze grace window: the streak is preserved at its current value rather
+  // than being reset to 1.
+  let newStreak: number;
+  if (diff !== null && diff === 1) {
+    newStreak = current.streak + 1;
+  } else if (diff !== null && diff <= STREAK_FREEZE_DAYS + 1) {
+    // Grace period: keep existing streak (freeze absorbs the missed day).
+    newStreak = current.streak;
+  } else {
+    newStreak = 1;
+  }
 
   const updated = await setUserStreak({
     userId,
@@ -86,7 +110,18 @@ export async function getStreakDetail(
     STREAK_MILESTONES.find((m) => m > normalizedStreak) ??
     STREAK_MILESTONES[STREAK_MILESTONES.length - 1];
 
-  const isAtRisk = lastPlayDay && dayDiff(lastPlayDay, today) === 1;
+  const diff = lastPlayDay ? dayDiff(lastPlayDay, today) : null;
+
+  // is_at_risk: the user missed yesterday and is one more missed day away
+  // from losing their streak (or entering/being in the freeze window).
+  const isAtRisk = diff !== null && diff >= 1;
+
+  // streak_frozen: the user missed between 1 and STREAK_FREEZE_DAYS calendar
+  // days — the freeze grace period is absorbing the gap. Once they play today
+  // the streak will continue from its preserved value (#743).
+  const streakFrozen =
+    diff !== null && diff >= 1 && diff <= STREAK_FREEZE_DAYS + 1 && lastPlayDay !== today;
+
   let repairDeadlineAt: string | null = null;
 
   if (isAtRisk && lastPlayDay) {
@@ -102,9 +137,15 @@ export async function getStreakDetail(
     30: "streak_30_days",
   };
 
+  // longest_streak is the persisted all-time maximum from the DB (#742).
+  const longestStreak =
+    typeof current.longest_streak === "number"
+      ? Math.max(current.longest_streak, normalizedStreak)
+      : normalizedStreak;
+
   return {
     current_streak: normalizedStreak,
-    longest_streak: normalizedStreak,
+    longest_streak: longestStreak,
     last_activity_at: lastPlayDay ? new Date(`${lastPlayDay}T00:00:00.000Z`).toISOString() : null,
     is_at_risk: !!isAtRisk,
     repair_deadline_at: repairDeadlineAt,
@@ -112,7 +153,7 @@ export async function getStreakDetail(
       days_required: nextMilestoneValue,
       reward_badge_id: badgeMap[nextMilestoneValue] || "streak_badge",
     },
-    streak_frozen: false,
+    streak_frozen: streakFrozen,
   };
 }
 
