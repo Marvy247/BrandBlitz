@@ -172,34 +172,8 @@ export async function recalculateWeeklyPoints(weekStart: string): Promise<void> 
 }
 
 export async function rankAndFlagWeek(weekStart: string): Promise<void> {
-  await query(
-    `
-    WITH ranked AS (
-      SELECT
-        la.id,
-        la.league,
-        la.group_id,
-        la.week_start,
-        la.user_id,
-        la.weekly_points,
-        ROW_NUMBER() OVER (
-          PARTITION BY la.league, la.group_id
-          ORDER BY la.weekly_points DESC, la.user_id ASC
-        ) AS rnk,
-        COUNT(*) OVER (PARTITION BY la.league, la.group_id) AS grp_count
-      FROM league_assignments la
-      WHERE la.week_start = $1::date
-    )
-    UPDATE league_assignments la
-    SET
-      rank_in_group = r.rnk,
-      promoted = (r.league IN ('bronze', 'silver') AND r.rnk <= 3),
-      demoted  = (r.league IN ('silver', 'gold') AND r.rnk > GREATEST(r.grp_count - 3, 0))
-    FROM ranked r
-    WHERE la.id = r.id
-    `,
-    [weekStart]
-  );
+  // Delegate to the canonical SQL implementation to avoid JS/SQL divergence.
+  await query("SELECT recalculate_league($1)", [weekStart]);
 }
 
 export async function getTopGoldUsers(weekStart: string): Promise<{ user_id: string }[]> {

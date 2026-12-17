@@ -15,16 +15,18 @@ export type PublicConfigKey = (typeof PUBLIC_CONFIG_KEYS)[number];
 export type PublicConfig = Partial<Record<PublicConfigKey, unknown>>;
 
 export async function getPublicConfig(): Promise<PublicConfig> {
-  const result = await query<{ key: string; value: unknown }>(
-    "SELECT key, value FROM app_config WHERE key = ANY($1::text[])",
-    [PUBLIC_CONFIG_KEYS]
-  );
-
-  const config: PublicConfig = {};
-  for (const row of result.rows) {
-    config[row.key as PublicConfigKey] = row.value;
-  }
-  return config;
+  const { getOrSetJson } = await import("../../lib/cache");
+  return getOrSetJson("config:public", 30, async () => {
+    const result = await query<{ key: string; value: unknown }>(
+      "SELECT key, value FROM app_config WHERE key = ANY($1::text[])",
+      [PUBLIC_CONFIG_KEYS]
+    );
+    const config: PublicConfig = {};
+    for (const row of result.rows) {
+      config[row.key as PublicConfigKey] = row.value;
+    }
+    return config;
+  });
 }
 
 export interface AppConfigRow {
@@ -55,20 +57,35 @@ export async function setConfig(
   value: Record<string, unknown>,
   actorId: string
 ): Promise<void> {
-  const existing = await query<{ value: Record<string, unknown> }>(
-    "SELECT value FROM app_config WHERE key = $1",
-    [key]
-  );
-
-  await query(
-    `INSERT INTO app_config (key, value, updated_by) VALUES ($1, $2, $3)
-     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = $3`,
-    [key, JSON.stringify(value), actorId]
-  );
-
-  await query(
-    `INSERT INTO audit_log (actor_id, action, entity, entity_key, before, after)
-     VALUES ($1, 'update', 'app_config', $2, $3, $4)`,
-    [actorId, key, existing.rows[0]?.value ?? null, value]
-  );
+  const { pool } = await import("../index");
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const existing = await client.query<{ value: Record<string, unknown> }>(
+      "SELECT value FROM app_config WHERE key = $1 FOR UPDATE",
+      [key]
+    );
+    await client.query(
+      `INSERT INTO app_config (key, value, updated_by) VALUES ($1, $2, $3)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = $3`,
+      [key, JSON.stringify(value), actorId]
+    );
+    await client.query(
+      `INSERT INTO audit_log (actor_id, action, entity, entity_key, before, after)
+       VALUES ($1, 'update', 'app_config', $2, $3, $4)`,
+      [actorId, key, existing.rows[0]?.value ?? null, value]
+    );
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+  try {
+    const { redis } = await import("../../lib/redis");
+    await redis.del("config:public");
+  } catch {
+    // cache invalidation is best-effort; source of truth is DB
+  }
 }

@@ -1,8 +1,8 @@
 import type { Request, Response, NextFunction } from "express";
-import jwt from "jsonwebtoken";
 import { config } from "../lib/config";
 import { redis } from "../lib/redis";
 import { extractApiKey, authenticateApiKey } from "./api-key-auth";
+import { verifyAccessToken } from "../lib/tokens";
 
 export interface AuthPayload {
   sub: string; // user ID
@@ -51,7 +51,7 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
   }
 
   try {
-    const payload = jwt.verify(token, config.JWT_SECRET, { algorithms: ["HS256"] }) as AuthPayload & {
+    const payload = verifyAccessToken(token) as unknown as AuthPayload & {
       iss?: string;
       aud?: string;
     };
@@ -106,7 +106,7 @@ export async function optionalAuth(
 
   if (token) {
     try {
-      const payload = jwt.verify(token, config.JWT_SECRET, { algorithms: ["HS256"] }) as AuthPayload & {
+      const payload = verifyAccessToken(token) as unknown as AuthPayload & {
         iss?: string;
         aud?: string;
       };
