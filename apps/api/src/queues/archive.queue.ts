@@ -1,12 +1,28 @@
-import { Queue, Worker } from "bullmq";
+import { Queue, Worker, type JobsOptions } from "bullmq";
 import { redis } from "../lib/redis";
 import { pool } from "../db";
 import { logger } from "../lib/logger";
+import { forwardToDlq, archiveDlqQueue } from "./dlq";
 
 const SHUTDOWN_TIMEOUT_MS = 30000; // 30 seconds
 
+/**
+ * The archive job runs once a month (first of each month at 00:00 UTC).
+ * A single transient Postgres error should not forfeit the entire month's
+ * archival, so we retry up to 3 times with exponential back-off.
+ * The transaction inside the worker rolls back cleanly on failure, so
+ * BullMQ-level retries compose safely with the per-attempt ROLLBACK.
+ */
+export const archiveJobOptions = {
+  attempts: 3,
+  backoff: { type: "exponential", delay: 10_000 },
+  removeOnComplete: { count: 10 },
+  removeOnFail: { count: 10 },
+} satisfies JobsOptions;
+
 export const archiveQueue = new Queue("archive", {
   connection: redis,
+  defaultJobOptions: archiveJobOptions,
 });
 
 export async function scheduleArchiveJob(): Promise<void> {
@@ -94,6 +110,22 @@ export function createArchiveWorker(): Worker {
   );
 
   setupGracefulShutdown(worker, "archive");
+
+  worker.on("failed", (job, err) => {
+    logger.error("Archive job failed", {
+      jobId: job?.id,
+      error: err.message,
+      attempts: job?.attemptsMade,
+    });
+    // Once all retries are exhausted, forward to the archive DLQ so the
+    // missed archival is recorded in audit_log and visible to operators (#734).
+    void forwardToDlq(archiveDlqQueue, job, err).catch((dlqErr) => {
+      logger.error("Failed to forward archive job to DLQ", {
+        jobId: job?.id,
+        error: (dlqErr as Error).message,
+      });
+    });
+  });
 
   return worker;
 }

@@ -282,6 +282,7 @@ export async function incrementUserEarnings(userId: string, amountUsdc: string):
 export interface StreakState {
   id: string;
   streak: number;
+  longest_streak: number;
   last_play_day: string | null;
   streak_repairs_this_month: number;
   streak_repair_available: boolean;
@@ -289,7 +290,7 @@ export interface StreakState {
 
 export async function getUserStreak(userId: string): Promise<StreakState | null> {
   const result = await query<StreakState>(
-    `SELECT id, streak, last_play_day, streak_repairs_this_month, streak_repair_available
+    `SELECT id, streak, longest_streak, last_play_day, streak_repairs_this_month, streak_repair_available
      FROM users
      WHERE id = $1 AND deleted_at IS NULL
      LIMIT 1`,
@@ -307,11 +308,14 @@ export async function setUserStreak(data: {
   const result = await query<StreakState>(
     `UPDATE users
      SET streak = $2,
+         -- Persist the new maximum whenever the current streak exceeds the
+         -- previously recorded best (#742).
+         longest_streak = GREATEST(longest_streak, $2),
          last_play_day = $3::date,
          streak_repair_available = $4,
          updated_at = NOW()
      WHERE id = $1
-     RETURNING id, streak, last_play_day, streak_repairs_this_month, streak_repair_available`,
+     RETURNING id, streak, longest_streak, last_play_day, streak_repairs_this_month, streak_repair_available`,
     [data.userId, data.streak, data.lastPlayDay, data.repairAvailable]
   );
   return result.rows[0];
@@ -324,13 +328,14 @@ export async function repairUserStreak(
   const result = await query<StreakState>(
     `UPDATE users
      SET streak = GREATEST(streak, 1),
+         longest_streak = GREATEST(longest_streak, streak, 1),
          last_play_day = $2::date,
          streak_repair_available = FALSE,
          streak_repairs_this_month = streak_repairs_this_month + 1,
          updated_at = NOW()
      WHERE id = $1
        AND streak_repairs_this_month < 1
-     RETURNING id, streak, last_play_day, streak_repairs_this_month, streak_repair_available`,
+     RETURNING id, streak, longest_streak, last_play_day, streak_repairs_this_month, streak_repair_available`,
     [userId, playDay]
   );
   return result.rows[0] ?? null;

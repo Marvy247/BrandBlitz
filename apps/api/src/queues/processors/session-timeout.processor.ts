@@ -3,6 +3,7 @@ import { redis } from "../../lib/redis";
 import { logger } from "../../lib/logger";
 import { metrics } from "../../lib/metrics";
 import { markAbandonedSessions } from "../../db/queries/sessions";
+import { forwardToDlq, sessionTimeoutDlqQueue } from "../dlq";
 
 const SHUTDOWN_TIMEOUT_MS = 30000; // 30 seconds
 
@@ -35,6 +36,12 @@ export function createSessionTimeoutWorker(WorkerImpl: typeof Worker = Worker): 
       jobId: job?.id,
       error: err.message,
       attempts: job?.attemptsMade,
+    });
+    void forwardToDlq(sessionTimeoutDlqQueue, job, err).catch((dlqErr) => {
+      logger.error("Failed to forward session-timeout job to DLQ", {
+        jobId: job?.id,
+        error: (dlqErr as Error).message,
+      });
     });
   });
 
