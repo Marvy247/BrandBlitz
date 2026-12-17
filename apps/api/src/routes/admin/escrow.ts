@@ -10,6 +10,7 @@ import {
   addSignature,
   getOperationSignatures,
   submitOperation,
+  markOperationFailed,
   getCosigners,
   createCosigner,
   updateCosigner,
@@ -22,7 +23,13 @@ import { logger } from "../../lib/logger";
 import { config } from "../../lib/config";
 import { EscrowClient } from "@brandblitz/stellar";
 import { Server as HorizonServer } from "@stellar/stellar-sdk/lib/horizon";
-import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
+import {
+  Keypair,
+  Networks,
+  Transaction,
+  TransactionBuilder,
+  type xdr,
+} from "@stellar/stellar-sdk";
 
 const router = Router();
 
@@ -378,42 +385,132 @@ router.post("/:operationId/submit", async (req, res) => {
     );
   }
 
-  // Combine all signatures and submit to Stellar
+  const signatures = await getOperationSignatures(operationId);
+  if (signatures.length < operation.threshold) {
+    throw createError(
+      `Insufficient signatures: have ${signatures.length}, need ${operation.threshold}`,
+      400
+    );
+  }
+
+  const networkPassphrase = getNetworkPassphrase();
+
+  // Combine every co-signer's signatures onto the proposed transaction. Each
+  // signed envelope must describe exactly the same transaction (same hash) as
+  // the unsigned XDR that was proposed, otherwise it is rejected.
+  let combined: Transaction;
   try {
-    const signatures = await getOperationSignatures(operationId);
+    combined = combineSignatures(
+      operation.xdr_unsigned,
+      signatures.map((sig) => sig.xdr_signed),
+      networkPassphrase
+    );
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    logger.warn("Rejected multisig operation with invalid signatures", { operationId, reason });
+    throw createError(`Invalid signed XDR: ${reason}`, 400, "INVALID_SIGNED_XDR");
+  }
 
-    // In production: combine XDRs and submit to Stellar network
-    // For now, we'll simulate successful submission
-    const mockTxHash = `mock_${operation.id.slice(0, 8)}`;
+  // Broadcast to the configured Stellar network.
+  let txHash: string;
+  try {
+    const horizon = new HorizonServer(config.STELLAR_HORIZON_URL);
+    const result = await horizon.submitTransaction(combined);
+    txHash = result.hash;
+  } catch (error) {
+    const reason = describeSubmissionError(error);
+    logger.error("Failed to submit multisig operation", { operationId, error: reason });
 
-    const submitted = await submitOperation(operationId, mockTxHash, req.user!.sub);
-
+    await markOperationFailed(operationId, reason);
     await logMultisigAudit({
       actorId: req.user!.sub,
       action: "multisig_submit",
-      reason: `Submitted multisig operation ${operationId} to Stellar (txHash: ${mockTxHash})`,
-    });
-
-    res.json({
-      operation: {
-        id: submitted.id,
-        status: submitted.status,
-        stellarTxHash: submitted.stellar_tx_hash,
-        submittedAt: submitted.submitted_at,
-      },
-    });
-  } catch (error) {
-    logger.error("Failed to submit multisig operation", {
-      operationId,
-      error: error instanceof Error ? error.message : String(error),
+      reason: `Stellar rejected multisig operation ${operationId}: ${reason}`,
     });
 
     throw createError(
       "Failed to submit operation to Stellar",
-      500,
+      502,
       "STELLAR_SUBMISSION_FAILED"
     );
   }
+
+  const submitted = await submitOperation(operationId, txHash, req.user!.sub);
+
+  await logMultisigAudit({
+    actorId: req.user!.sub,
+    action: "multisig_submit",
+    reason: `Submitted multisig operation ${operationId} to Stellar (txHash: ${txHash})`,
+  });
+
+  res.json({
+    operation: {
+      id: submitted.id,
+      status: submitted.status,
+      stellarTxHash: submitted.stellar_tx_hash,
+      submittedAt: submitted.submitted_at,
+    },
+  });
 });
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
+function getNetworkPassphrase(): string {
+  return config.STELLAR_NETWORK === "testnet" ? Networks.TESTNET : Networks.PUBLIC;
+}
+
+/**
+ * Merge the decorated signatures from every signed envelope onto the
+ * proposed (unsigned) transaction. Throws if any envelope is not a signed
+ * copy of the proposed transaction.
+ */
+export function combineSignatures(
+  xdrUnsigned: string,
+  signedXdrs: string[],
+  networkPassphrase: string
+): Transaction {
+  const base = TransactionBuilder.fromXDR(xdrUnsigned, networkPassphrase);
+  if (!(base instanceof Transaction)) {
+    throw new Error("Fee-bump transactions are not supported for multisig operations");
+  }
+  const expectedHash = base.hash().toString("hex");
+
+  const signatureKey = (sig: xdr.DecoratedSignature) =>
+    `${sig.hint().toString("hex")}:${sig.signature().toString("hex")}`;
+  const seen = new Set<string>(base.signatures.map(signatureKey));
+  const merged: xdr.DecoratedSignature[] = [];
+  const addSignature = (sig: xdr.DecoratedSignature) => {
+    const key = signatureKey(sig);
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(sig);
+  };
+
+  for (const signedXdr of signedXdrs) {
+    const signed = TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+    if (!(signed instanceof Transaction)) {
+      throw new Error("Signed envelope is a fee-bump transaction");
+    }
+    if (signed.hash().toString("hex") !== expectedHash) {
+      throw new Error("Signed envelope does not match the proposed transaction");
+    }
+    if (signed.signatures.length === 0) {
+      throw new Error("Signed envelope contains no signatures");
+    }
+    signed.signatures.forEach(addSignature);
+  }
+
+  merged.forEach((sig) => base.signatures.push(sig));
+  return base;
+}
+
+function describeSubmissionError(error: unknown): string {
+  const resultCodes = (error as { response?: { data?: { extras?: { result_codes?: unknown } } } })
+    ?.response?.data?.extras?.result_codes;
+  if (resultCodes) {
+    return `Horizon result codes: ${JSON.stringify(resultCodes)}`;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
 
 export default router;
