@@ -22,11 +22,13 @@ import { redis } from "../lib/redis";
 import { logger } from "../lib/logger";
 import { config } from "../lib/config";
 import { normalizeClientIp } from "../lib/ip";
+import { metrics } from "../lib/metrics";
 
 // ── Metrics ───────────────────────────────────────────────────────────────────
 
 /** Increment a labelled 429 counter so dashboards / alerts can track spikes. */
 function record429(limiterName: string, key: string): void {
+  metrics.inc("rate_limit.exceeded_total", { limiter: limiterName });
   logger.warn("Rate limit exceeded", {
     limiter: limiterName,
     key,

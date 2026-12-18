@@ -5,6 +5,8 @@ import { logger } from "../lib/logger";
 import { query } from "../db/index";
 
 const WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS = 300;
+let secretsCache: { value: { current: string; pending?: string }; expiresAt: number } | null = null;
+export function resetWebhookSecretsCache(): void { secretsCache = null; }
 
 interface WebhookSecret {
   secret: string;
@@ -12,6 +14,8 @@ interface WebhookSecret {
 }
 
 async function getWebhookSecrets(): Promise<{ current: string; pending?: string }> {
+  if (secretsCache && Date.now() < secretsCache.expiresAt) return secretsCache.value;
+  let expiresAt = Date.now() + 10_000;
   const result = await query<{ key: string; value: WebhookSecret }>(
     `SELECT key, value FROM app_config WHERE key IN ('webhook_secret_current', 'webhook_secret_pending')`
   );
@@ -25,6 +29,7 @@ async function getWebhookSecrets(): Promise<{ current: string; pending?: string 
       // Check if pending secret has expired
       if (row.value.expiresAt && new Date(row.value.expiresAt) > new Date()) {
         secrets.pending = row.value.secret;
+        expiresAt = Math.min(expiresAt, new Date(row.value.expiresAt).getTime());
       }
     }
   }
@@ -34,6 +39,7 @@ async function getWebhookSecrets(): Promise<{ current: string; pending?: string 
     secrets.current = process.env.WEBHOOK_SECRET;
   }
 
+  secretsCache = { value: secrets, expiresAt };
   return secrets;
 }
 

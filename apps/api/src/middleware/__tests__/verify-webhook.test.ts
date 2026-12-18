@@ -29,7 +29,7 @@ vi.mock("../../lib/config", () => ({
 
 // ── Import after mocks ────────────────────────────────────────────────────────
 
-import { verifyWebhook, signWebhookPayload } from "../verify-webhook";
+import { verifyWebhook, signWebhookPayload, resetWebhookSecretsCache } from "../verify-webhook";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -72,6 +72,7 @@ function setDbSecrets(secrets: { current: string; pending?: string }) {
 describe("verifyWebhook middleware (Issue #407)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetWebhookSecretsCache();
     mocks.redisSet.mockResolvedValue("OK");
     setDbSecrets({ current: WEBHOOK_SECRET });
   });
@@ -433,5 +434,13 @@ describe("verifyWebhook middleware (Issue #407)", () => {
       expect(res.json).toHaveBeenCalledWith({ status: "duplicate" });
       expect(next).not.toHaveBeenCalled();
     });
+  });
+  it("queries DB at most once within the cache TTL", async () => {
+    const ts = Math.floor(Date.now() / 1000), rawBody = Buffer.from('{"event":"deposit"}', "utf8");
+    const sig = signWebhookPayload(rawBody, ts, WEBHOOK_SECRET);
+    const mkReq = (id: string) => fakeReq({ headers: { "x-webhook-signature": `sha256=${sig}`, "x-webhook-timestamp": String(ts), "x-webhook-id": id }, rawBody });
+    await verifyWebhook(mkReq("wh-cache-1"), fakeRes(), fakeNext());
+    await verifyWebhook(mkReq("wh-cache-2"), fakeRes(), fakeNext());
+    expect(mocks.query).toHaveBeenCalledTimes(1);
   });
 });
