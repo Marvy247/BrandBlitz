@@ -26,6 +26,12 @@ function pendingUploadKey(userId: string, s3Key: string): string {
   return `upload:pending:${userId}:${s3Key}`;
 }
 
+/** Set by /verify once the object is validated, so /complete can still prove
+ *  ownership after /verify has consumed the pending key (#720). */
+function verifiedUploadKey(userId: string, s3Key: string): string {
+  return `upload:verified:${userId}:${s3Key}`;
+}
+
 /** Keys produced by /presign: `<prefix>/<uuid>` (#719). A bare UUID is not a valid key. */
 const UPLOAD_KEY_PATTERN = /^(logos|products|avatars)\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -220,7 +226,14 @@ router.post("/verify", authenticate, async (req, res) => {
     );
   }
 
-  // Remove ownership record now that the upload is committed
+  // Hand ownership over to /complete: record the verified state before the
+  // pending key is cleared so verify -> complete succeeds (#720).
+  await redis.set(
+    verifiedUploadKey(req.user!.sub, key),
+    "1",
+    "EX",
+    PENDING_UPLOAD_TTL_SECONDS
+  );
   await redis.del(pendingUploadKey(req.user!.sub, key));
   res.json({ exists: true, publicUrl: getPublicUrl(bucket, key) });
 });
@@ -248,6 +261,7 @@ router.delete("/abort", authenticate, async (req, res) => {
 
   await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
   await redis.del(ownershipKey);
+  await redis.del(verifiedUploadKey(req.user!.sub, key));
   res.status(204).end();
 });
 
@@ -267,7 +281,8 @@ router.post("/complete", authenticate, async (req, res) => {
 
   // Verify the upload exists and the user owns it
   const uploadKey = pendingUploadKey(req.user!.sub, uploadId);
-  const owned = await redis.get(uploadKey);
+  const verifiedKey = verifiedUploadKey(req.user!.sub, uploadId);
+  const owned = (await redis.get(uploadKey)) ?? (await redis.get(verifiedKey));
   if (!owned) {
     throw createError("Upload not found or not owned by user", 403);
   }
@@ -301,8 +316,9 @@ router.post("/complete", authenticate, async (req, res) => {
     await query("UPDATE challenges SET asset_url = $1 WHERE id = $2", [publicUrl, resourceId]);
   }
 
-  // Clear ownership record
+  // Clear ownership records
   await redis.del(uploadKey);
+  await redis.del(verifiedKey);
 
   res.json({ assetUrl: publicUrl, optimizedKey });
 });
