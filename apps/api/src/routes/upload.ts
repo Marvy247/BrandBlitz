@@ -26,6 +26,9 @@ function pendingUploadKey(userId: string, s3Key: string): string {
   return `upload:pending:${userId}:${s3Key}`;
 }
 
+/** Keys produced by /presign: `<prefix>/<uuid>` (#719). A bare UUID is not a valid key. */
+const UPLOAD_KEY_PATTERN = /^(logos|products|avatars)\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const router = Router();
 
 export const ALLOWED_UPLOAD_TYPES = {
@@ -256,7 +259,7 @@ router.delete("/abort", authenticate, async (req, res) => {
 router.post("/complete", authenticate, async (req, res) => {
   const { uploadId, resourceType, resourceId } = z
     .object({
-      uploadId: z.string().uuid(),
+      uploadId: z.string().regex(UPLOAD_KEY_PATTERN, "uploadId must be a key returned by /upload/presign"),
       resourceType: z.enum(["brand-logo", "challenge-asset", "user-avatar"]),
       resourceId: z.string().uuid(),
     })
