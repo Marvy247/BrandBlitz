@@ -10,6 +10,15 @@ import { Button } from "@/components/ui/button";
 import { ThemeToggle } from "./theme-toggle";
 import { NotificationBell } from "./notification-bell";
 
+/**
+ * The letter shown in the avatar circle when a user has no image. An empty or
+ * whitespace-only name is treated like a missing one, so the circle shows "U"
+ * instead of nothing (`"".charAt(0)` is `""`, which `??` does not replace).
+ */
+export function avatarInitial(name: string | null | undefined): string {
+  return name?.trim().charAt(0).toUpperCase() || "U";
+}
+
 export function Header() {
   const { data: session, status } = useSession();
   const pathname = usePathname();
@@ -63,14 +72,14 @@ export function Header() {
     <>
       <Link
         href="/challenge"
-        className="block py-2 text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors"
+        className="block py-2 text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)]"
         onClick={() => setMenuOpen(false)}
       >
         Challenges
       </Link>
       <Link
         href="/leaderboard"
-        className="block py-2 text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors"
+        className="block py-2 text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)]"
         onClick={() => setMenuOpen(false)}
       >
         Leaderboard
@@ -78,7 +87,7 @@ export function Header() {
       {session && (
         <Link
           href="/dashboard"
-          className="block py-2 text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors"
+          className="block py-2 text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)]"
           onClick={() => setMenuOpen(false)}
         >
           Dashboard
@@ -88,14 +97,14 @@ export function Header() {
   );
 
   return (
-    <header className="border-b border-[var(--border)] bg-[var(--background)]/95 backdrop-blur-sm sticky top-0 z-50">
-      <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between">
-        <Link href="/" className="font-extrabold text-xl text-[var(--primary)]">
+    <header className="bg-[var(--background)]/95 sticky top-0 z-50 border-b border-[var(--border)] backdrop-blur-sm">
+      <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-6">
+        <Link href="/" className="text-xl font-extrabold text-[var(--primary)]">
           BrandBlitz
         </Link>
 
         {/* Desktop nav */}
-        <nav className="hidden md:flex items-center gap-6 text-sm">{navLinks}</nav>
+        <nav className="hidden items-center gap-6 text-sm md:flex">{navLinks}</nav>
 
         <div className="flex items-center gap-3">
           <ThemeToggle />
@@ -103,9 +112,10 @@ export function Header() {
 
           {/* Hamburger — mobile only */}
           <button
-            className="md:hidden flex flex-col justify-center items-center w-10 h-10 gap-1.5 rounded-md hover:bg-[var(--muted)] transition-colors"
+            className="flex h-10 w-10 flex-col items-center justify-center gap-1.5 rounded-md transition-colors hover:bg-[var(--muted)] md:hidden"
             aria-label="Open menu"
             aria-expanded={menuOpen}
+            aria-controls="mobile-menu-panel"
             onClick={() => setMenuOpen((prev) => !prev)}
           >
             <span className="block h-0.5 w-5 bg-[var(--foreground)] transition-transform" />
@@ -114,19 +124,19 @@ export function Header() {
           </button>
 
           {status === "loading" ? null : session ? (
-            <div className="hidden md:flex items-center gap-3">
+            <div className="hidden items-center gap-3 md:flex">
               {session.user?.image ? (
                 <Image
                   src={session.user.image}
-                  alt={session.user.name ?? "User"}
+                  alt={session.user.name?.trim() || "User"}
                   width={32}
                   height={32}
                   sizes="32px"
                   className="h-8 w-8 rounded-full object-cover"
                 />
               ) : (
-                <div className="h-8 w-8 rounded-full bg-[var(--primary)] flex items-center justify-center text-white text-sm font-bold">
-                  {session.user?.name?.charAt(0).toUpperCase() ?? "U"}
+                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--primary)] text-sm font-bold text-white">
+                  {avatarInitial(session.user?.name)}
                 </div>
               )}
               <Button variant="ghost" size="sm" onClick={() => signOut()}>
@@ -143,23 +153,26 @@ export function Header() {
 
       {/* Mobile menu */}
       {menuOpen && (
-        <div id="mobile-menu-panel" className="md:hidden border-t border-[var(--border)] bg-[var(--background)] px-6 pb-4">
-          <nav className="flex flex-col text-sm pt-3">{navLinks}</nav>
-          <div className="mt-4 pt-4 border-t border-[var(--border)]">
+        <div
+          id="mobile-menu-panel"
+          className="border-t border-[var(--border)] bg-[var(--background)] px-6 pb-4 md:hidden"
+        >
+          <nav className="flex flex-col pt-3 text-sm">{navLinks}</nav>
+          <div className="mt-4 border-t border-[var(--border)] pt-4">
             {session ? (
               <div className="flex items-center gap-3">
                 {session.user?.image ? (
                   <Image
                     src={session.user.image}
-                    alt={session.user.name ?? "User"}
+                    alt={session.user.name?.trim() || "User"}
                     width={32}
                     height={32}
                     sizes="32px"
                     className="h-8 w-8 rounded-full object-cover"
                   />
                 ) : (
-                  <div className="h-8 w-8 rounded-full bg-[var(--primary)] flex items-center justify-center text-white text-sm font-bold">
-                    {session.user?.name?.charAt(0).toUpperCase() ?? "U"}
+                  <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--primary)] text-sm font-bold text-white">
+                    {avatarInitial(session.user?.name)}
                   </div>
                 )}
                 <span className="text-sm text-[var(--foreground)]">{session.user?.name}</span>
@@ -169,7 +182,7 @@ export function Header() {
               </div>
             ) : (
               <Link href="/login" onClick={() => setMenuOpen(false)}>
-                <Button size="sm" className="w-full min-h-[44px]">
+                <Button size="sm" className="min-h-[44px] w-full">
                   Sign In
                 </Button>
               </Link>

@@ -90,10 +90,7 @@ export async function ensureUserReferralCode(userId: string): Promise<string> {
   throw new Error("Unable to assign referral code");
 }
 
-export async function recordReferralFingerprint(
-  userId: string,
-  req: Request,
-): Promise<void> {
+export async function recordReferralFingerprint(userId: string, req: Request): Promise<void> {
   const fingerprint = computeFingerprint({
     visitorId: readRequestHeader(req, "x-visitor-id"),
     deviceId: readRequestHeader(req, "x-device-id"),
@@ -101,17 +98,25 @@ export async function recordReferralFingerprint(
     userAgent: req.headers["user-agent"],
   });
 
-  await redis.set(
-    fingerprintKey(fingerprint),
-    userId,
-    "EX",
-    REFERRAL_OWNER_TTL_SECONDS,
-  );
+  await redis.set(fingerprintKey(fingerprint), userId, "EX", REFERRAL_OWNER_TTL_SECONDS);
 }
 
+/**
+ * Consume a pending referral attribution from a request.
+ *
+ * Implements a device fingerprint-collision guard with a 365-day TTL:
+ * - On signup, the device fingerprint is recorded in Redis mapping fingerprint -> userId.
+ * - If a different user later attempts to use the same fingerprint with a valid referral code,
+ *   the attribution is rejected with a 409 error code "FINGERPRINT_COLLISION" to block potential fraud.
+ * - Legitimate shared-device referrals rejected by this guard can be manually attributed by admins
+ *   via POST /admin/referrals/manual-attribution to override the collision.
+ * - All rejections are logged with the reason for audit and false-positive-rate measurement.
+ *
+ * Returns early if no code is present, allowing the fingerprint to be recorded without attribution.
+ */
 export async function consumePendingReferralAttribution(
   userId: string,
-  req: Request,
+  req: Request
 ): Promise<void> {
   const codeFromRequest = readReferralCode(req);
   const fingerprint = computeFingerprint({
@@ -122,7 +127,7 @@ export async function consumePendingReferralAttribution(
   });
 
   const code = normalizeCode(
-    codeFromRequest ?? (await redis.get(pendingReferralKey(fingerprint))) ?? "",
+    codeFromRequest ?? (await redis.get(pendingReferralKey(fingerprint))) ?? ""
   );
 
   if (!code || !isValidCode(code)) {
@@ -142,13 +147,16 @@ export async function consumePendingReferralAttribution(
 
   const existingFingerprintOwner = await redis.get(fingerprintKey(fingerprint));
   if (existingFingerprintOwner && existingFingerprintOwner !== userId) {
-    throw createError("Referral attribution rejected for this device", 409);
+    logger.warn("Referral attribution rejected - fingerprint collision", {
+      userId,
+      referrerId: referrer.id,
+      existingOwnerId: existingFingerprintOwner,
+      rejectionReason: "fingerprint_collision_guard",
+    });
+    throw createError("Referral attribution rejected for this device", 409, "FINGERPRINT_COLLISION");
   }
 
-  const reverseReferral = await findReferralByReferrerAndReferred(
-    userId,
-    referrer.id,
-  );
+  const reverseReferral = await findReferralByReferrerAndReferred(userId, referrer.id);
   if (reverseReferral) {
     throw createError("Referral cycle detected", 409);
   }
@@ -188,14 +196,14 @@ export async function getReferralStats(userId: string): Promise<{
 export async function isFraudSession(sessionId: string): Promise<boolean> {
   const result = await query<{ exists: boolean }>(
     "SELECT EXISTS (SELECT 1 FROM fraud_flags WHERE session_id = $1) AS exists",
-    [sessionId],
+    [sessionId]
   );
   return result.rows[0]?.exists === true;
 }
 
 async function findReferralSessionId(
   referredUserId: string,
-  challengeId?: string | null,
+  challengeId?: string | null
 ): Promise<string | null> {
   if (!challengeId) return null;
   const session = await getSession(referredUserId, challengeId);
@@ -224,7 +232,7 @@ export async function auditReferralBonusSkipped(params: {
         challengeId: params.challengeId ?? null,
         reason: "fraud_flag",
       },
-    ],
+    ]
   );
 }
 
@@ -262,8 +270,7 @@ export async function queueReferralBonusForPayout(params: {
 
   const refereeAmount = 10_000_000n;
   const referrerAmount = params.referralWinAmountStroops / 10n;
-  const cappedReferrerAmount =
-    referrerAmount > 50_000_000n ? 50_000_000n : referrerAmount;
+  const cappedReferrerAmount = referrerAmount > 50_000_000n ? 50_000_000n : referrerAmount;
 
   if (cappedReferrerAmount < 1n || refereeAmount < 1n) return;
 
@@ -313,9 +320,7 @@ function readReferralCode(req: Request): string | undefined {
   return undefined;
 }
 
-function resolvePayoutAddress(
-  user: Awaited<ReturnType<typeof findUserById>>,
-): string | null {
+function resolvePayoutAddress(user: Awaited<ReturnType<typeof findUserById>>): string | null {
   if (!user) return null;
   const embedded = user.embedded_wallet_address?.trim();
   const stellar = user.stellar_address?.trim();

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 interface ActivityRecord {
   date: string;
@@ -79,7 +79,14 @@ export function StreakHeatmap({ activity }: StreakHeatmapProps) {
 
   const formatDate = (dateStr: string): string => {
     const date = new Date(dateStr + "T00:00:00Z");
-    return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    const locale = typeof navigator !== "undefined" ? navigator.language : "en-US";
+    return date.toLocaleDateString(locale, { month: "short", day: "numeric" });
+  };
+
+  const formatCellAriaLabel = (dateStr: string, sessionCount: number): string => {
+    const date = new Date(dateStr.includes("T") ? dateStr : dateStr + "T00:00:00Z");
+    const formattedDate = date.toLocaleDateString("en-US", { month: "long", day: "numeric" });
+    return `${formattedDate}: ${sessionCount} ${sessionCount === 1 ? "session" : "sessions"}`;
   };
 
   const weeks = getCellGroupsByWeek();
@@ -96,12 +103,9 @@ export function StreakHeatmap({ activity }: StreakHeatmapProps) {
   }, []);
   const displayWeeks = isMobile ? weeks.slice(-26) : weeks;
 
-  const handleCellHover = (
-    e: React.MouseEvent<HTMLDivElement>,
-    date: string
-  ) => {
+  const updateTooltipPos = (target: HTMLElement, date: string) => {
     if (!date) return;
-    const rect = e.currentTarget.getBoundingClientRect();
+    const rect = target.getBoundingClientRect();
     let tooltipX = rect.left + rect.width / 2; // Center tooltip initially
     const tooltipWidth = 150; // Estimated tooltip width
     const padding = 10; // Padding from screen edge
@@ -115,23 +119,35 @@ export function StreakHeatmap({ activity }: StreakHeatmapProps) {
     setHoveredDate(date);
   };
 
+  const handleCellHover = (e: React.MouseEvent<HTMLDivElement>, date: string) => {
+    updateTooltipPos(e.currentTarget, date);
+  };
+
+  const handleCellFocus = (e: React.FocusEvent<HTMLDivElement>, date: string) => {
+    updateTooltipPos(e.currentTarget, date);
+  };
+
   const hoveredRecord = activity.find((r) => r.date === hoveredDate);
 
   return (
     <div className="w-full">
       <div className="inline-block">
-        <div className="grid gap-1" style={{ gridTemplateColumns: `repeat(${displayWeeks.length}, 1fr)` }}>
+        <div
+          className="grid gap-1"
+          style={{ gridTemplateColumns: `repeat(${displayWeeks.length}, 1fr)` }}
+        >
           {displayWeeks.map((week, weekIndex) =>
             week.map((record, dayIndex) => (
               <div
                 key={`${weekIndex}-${dayIndex}`}
+                data-date={record.date || undefined}
                 onMouseEnter={(e) => handleCellHover(e, record.date)}
                 onMouseLeave={() => setHoveredDate(null)}
                 className={`h-3 w-3 rounded-sm border border-[var(--border)] transition-all ${
                   record.date
-                    ? `${getColorClass(record.session_count)} ${getDarkColorClass(record.session_count)} cursor-pointer hover:ring-2 hover:ring-offset-1 hover:ring-[var(--primary)]`
+                    ? `${getColorClass(record.session_count)} ${getDarkColorClass(record.session_count)} cursor-pointer hover:ring-2 hover:ring-[var(--primary)] hover:ring-offset-1`
                     : "bg-slate-50 dark:bg-slate-800"
-                } ${hoveredDate === record.date ? "ring-2 ring-offset-1 ring-[var(--primary)]" : ""}`}
+                } ${hoveredDate === record.date ? "ring-2 ring-[var(--primary)] ring-offset-1" : ""}`}
               />
             ))
           )}
@@ -139,6 +155,7 @@ export function StreakHeatmap({ activity }: StreakHeatmapProps) {
 
         {hoveredRecord && hoveredDate && (
           <div
+            role="tooltip"
             className="absolute z-50 rounded-md bg-slate-900 px-2 py-1 text-xs text-white"
             style={{
               left: `${tooltipPos.x}px`,
@@ -146,7 +163,8 @@ export function StreakHeatmap({ activity }: StreakHeatmapProps) {
               pointerEvents: "none",
             }}
           >
-            {hoveredRecord.session_count} {hoveredRecord.session_count === 1 ? "session" : "sessions"} on{" "}
+            {hoveredRecord.session_count}{" "}
+            {hoveredRecord.session_count === 1 ? "session" : "sessions"} on{" "}
             {formatDate(hoveredDate)}
           </div>
         )}

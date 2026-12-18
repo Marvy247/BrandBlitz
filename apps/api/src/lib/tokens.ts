@@ -11,11 +11,29 @@ export const ACCESS_TOKEN_TTL = "15m";
 export const REFRESH_TOKEN_TTL = "30d";
 const REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60;
 
-export interface AccessPayload { sub: string; email: string; role: string; jti: string; iat: number; exp: number; }
-export interface RefreshPayload { sub: string; email: string; type: "refresh"; jti: string; iat: number; exp: number; }
+export interface AccessPayload {
+  sub: string;
+  email: string;
+  role: string;
+  jti: string;
+  iat: number;
+  exp: number;
+}
+export interface RefreshPayload {
+  sub: string;
+  email: string;
+  type: "refresh";
+  jti: string;
+  iat: number;
+  exp: number;
+}
 
-function accessSecret() { return config.JWT_SECRET; }
-function refreshSecret() { return config.JWT_REFRESH_SECRET ?? config.JWT_SECRET; }
+function accessSecret() {
+  return config.JWT_SECRET;
+}
+function refreshSecret() {
+  return config.JWT_REFRESH_SECRET ?? config.JWT_SECRET;
+}
 
 /**
  * Returns the previous JWT secret (set as JWT_SECRET_PREVIOUS) that is still
@@ -50,7 +68,11 @@ export function signAccessToken(user: { id: string; email: string; role?: string
 }
 
 export function signRefreshToken(user: { id: string; email: string }): string {
-  return jwt.sign({ sub: user.id, email: user.email, type: "refresh", jti: randomUUID() }, refreshSecret(), { expiresIn: REFRESH_TOKEN_TTL });
+  return jwt.sign(
+    { sub: user.id, email: user.email, type: "refresh", jti: randomUUID() },
+    refreshSecret(),
+    { expiresIn: REFRESH_TOKEN_TTL }
+  );
 }
 
 /**
@@ -60,19 +82,19 @@ export function signRefreshToken(user: { id: string; email: string }): string {
  */
 export function verifyAccessToken(token: string): AccessPayload {
   try {
-    return jwt.verify(token, accessSecret()) as AccessPayload;
+    return jwt.verify(token, accessSecret(), { algorithms: ["HS256"] }) as AccessPayload;
   } catch (primaryError) {
     const prev = previousAccessSecret();
     if (prev) {
       // May throw — let the error propagate so callers see a proper JWT error
-      return jwt.verify(token, prev) as AccessPayload;
+      return jwt.verify(token, prev, { algorithms: ["HS256"] }) as AccessPayload;
     }
     throw primaryError;
   }
 }
 
 export function verifyRefreshToken(token: string): RefreshPayload {
-  const p = jwt.verify(token, refreshSecret()) as RefreshPayload;
+  const p = jwt.verify(token, refreshSecret(), { algorithms: ["HS256"] }) as RefreshPayload;
   if (p.type !== "refresh") throw new Error("Not a refresh token");
   return p;
 }

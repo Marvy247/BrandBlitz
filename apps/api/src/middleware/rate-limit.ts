@@ -16,17 +16,19 @@
  */
 
 import type { Request, Response } from "express";
-import { isIP } from "node:net";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { RedisStore } from "rate-limit-redis";
 import { redis } from "../lib/redis";
 import { logger } from "../lib/logger";
 import { config } from "../lib/config";
+import { normalizeClientIp } from "../lib/ip";
+import { metrics } from "../lib/metrics";
 
 // ── Metrics ───────────────────────────────────────────────────────────────────
 
 /** Increment a labelled 429 counter so dashboards / alerts can track spikes. */
 function record429(limiterName: string, key: string): void {
+  metrics.inc("rate_limit.exceeded_total", { limiter: limiterName });
   logger.warn("Rate limit exceeded", {
     limiter: limiterName,
     key,
@@ -36,58 +38,7 @@ function record429(limiterName: string, key: string): void {
 
 // ── Key derivation ────────────────────────────────────────────────────────────
 
-function parseIpv4Hextets(part: string): string[] | null {
-  if (isIP(part) !== 4) return null;
-
-  const octets = part.split(".").map((octet) => Number.parseInt(octet, 10));
-  return [
-    ((octets[0] << 8) | octets[1]).toString(16),
-    ((octets[2] << 8) | octets[3]).toString(16),
-  ];
-}
-
-function expandIpv6(address: string): string[] | null {
-  const withoutZone = address.split("%", 1)[0].toLowerCase();
-  const halves = withoutZone.split("::");
-  if (halves.length > 2) return null;
-
-  const expandParts = (value: string): string[] => {
-    if (!value) return [];
-    return value.split(":").flatMap((part) => parseIpv4Hextets(part) ?? [part]);
-  };
-
-  const left = expandParts(halves[0]);
-  const right = halves.length === 2 ? expandParts(halves[1]) : [];
-  const missing = 8 - left.length - right.length;
-  if (missing < 0 || (halves.length === 1 && missing !== 0)) return null;
-
-  return [...left, ...Array.from({ length: missing }, () => "0"), ...right].map((part) =>
-    Number.parseInt(part || "0", 16).toString(16)
-  );
-}
-
-export function normalizeClientIp(ip: string | undefined): string {
-  if (!ip) return "anonymous";
-
-  const forwardedIp = ip.split(",", 1)[0].trim();
-  const unwrapped =
-    forwardedIp.startsWith("[") && forwardedIp.includes("]")
-      ? forwardedIp.slice(1, forwardedIp.indexOf("]"))
-      : forwardedIp;
-  const withoutZone = unwrapped.split("%", 1)[0].toLowerCase();
-
-  if (isIP(withoutZone) === 4) return withoutZone;
-
-  const ipv4Mapped = withoutZone.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
-  if (ipv4Mapped && isIP(ipv4Mapped[1]) === 4) return ipv4Mapped[1];
-
-  if (isIP(withoutZone) !== 6) return forwardedIp || "anonymous";
-
-  const hextets = expandIpv6(withoutZone);
-  if (!hextets) return withoutZone;
-
-  return `${hextets.slice(0, 4).join(":")}::/64`;
-}
+export { normalizeClientIp };
 
 /**
  * Returns the JWT `sub` for authenticated requests, or the client IP for
@@ -109,9 +60,10 @@ function ipKey(req: Request): string {
 function makeRedisStore() {
   return new RedisStore({
     sendCommand: async (...args: string[]) => {
-      const command = typeof (redis as any).call === "function"
-        ? (redis as any).call
-        : (redis as any).sendCommand;
+      const command =
+        typeof (redis as any).call === "function"
+          ? (redis as any).call
+          : (redis as any).sendCommand;
       if (!command) throw new TypeError("Redis client does not support call/sendCommand");
       try {
         return await command.apply(redis, args);
@@ -135,6 +87,11 @@ let cachedRateLimit = 200;
 let lastRateLimitFetch = 0;
 const RATE_LIMIT_CACHE_TTL = 10000; // 10 seconds
 
+/** Force the next rate-limit check to re-fetch rate_limit_requests_per_minute from config. */
+export function resetRateLimitCache(): void {
+  lastRateLimitFetch = 0;
+}
+
 async function getApiRateLimit(): Promise<number> {
   const now = Date.now();
   if (now - lastRateLimitFetch > RATE_LIMIT_CACHE_TTL) {
@@ -144,7 +101,9 @@ async function getApiRateLimit(): Promise<number> {
         cachedRateLimit = configObj.limit;
       }
     } catch (err) {
-      logger.warn("Failed to fetch rate_limit_requests_per_minute", { error: (err as Error).message });
+      logger.warn("Failed to fetch rate_limit_requests_per_minute", {
+        error: (err as Error).message,
+      });
     }
     lastRateLimitFetch = now;
   }
@@ -204,6 +163,21 @@ export const challengeStartLimiter = rateLimit({
   handler: (req, res) => {
     record429("challengeStartLimiter", userAwareKey(req));
     res.status(429).json({ error: "Too many challenge attempts" });
+  },
+});
+
+/** User reports are deliberately much tighter than normal API traffic. */
+export const reportLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  keyGenerator: userAwareKey,
+  passOnStoreError: true,
+  store: redisStore,
+  handler: (req, res) => {
+    record429("reportLimiter", userAwareKey(req));
+    res.status(429).json({ error: "Too many reports, please try again later" });
   },
 });
 
@@ -321,20 +295,23 @@ export const questionPreviewLimiter = rateLimit({
 });
 
 /**
- * Challenge report: 5 req / 15 min per authenticated user.
- * Prevents report-spam across multiple challenges.
+ * Personal API key rate limit: 120 req / minute per API key.
+ * Independent of user session rate limits (#1027).
  */
-export const reportLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 5,
+export const personalApiKeyLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
   standardHeaders: "draft-7",
   legacyHeaders: false,
-  keyGenerator: (req) => (req.user?.sub ? `user:${req.user.sub}` : `ip:${normalizeClientIp(req.ip)}`),
+  keyGenerator: (req) =>
+    req.user?.apiKeyId ? `apikey:${req.user.apiKeyId}` : `apikey:${ipKey(req)}`,
   passOnStoreError: true,
   store: redisStore,
   handler: (req, res) => {
-    const key = req.user?.sub ? `user:${req.user.sub}` : `ip:${normalizeClientIp(req.ip)}`;
-    record429("reportLimiter", key);
-    res.status(429).json({ error: "Too many report requests, please try again later" });
+    const key = req.user?.apiKeyId
+      ? `apikey:${req.user.apiKeyId}`
+      : `apikey:${normalizeClientIp(req.ip)}`;
+    record429("personalApiKeyLimiter", key);
+    res.status(429).json({ error: "API key rate limit exceeded", code: "RATE_LIMIT_EXCEEDED" });
   },
 });

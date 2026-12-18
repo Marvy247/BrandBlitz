@@ -10,16 +10,88 @@ import { createError } from "../middleware/error";
 import { logger } from "../lib/logger";
 import { DLQ_QUEUES, DLQ_SOURCE_QUEUES, type DeadLetterPayload } from "../queues/dlq";
 import { feeBumpTransaction } from "@brandblitz/stellar";
-import { updatePayoutFeeBumpStatus } from "../db/queries/payouts";
+import { getStuckPayouts, updatePayoutFeeBumpStatus } from "../db/queries/payouts";
+import { metrics } from "../lib/metrics";
 import { config } from "../lib/config";
 import { pool, query } from "../db/index";
-import { webhookRotationLimiter } from "../middleware/rate-limit";
 import { sessionTimeoutQueue } from "../queues/session-timeout.queue";
 
 const router = Router();
 
 router.use(authenticate);
 router.use(requireAdmin);
+
+const FeeBumpRecoverySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(50).default(50),
+});
+
+/**
+ * POST /admin/payouts/fee-bump-recovery
+ * Retry failed Stellar payouts with fee-bump envelopes.
+ */
+router.post("/payouts/fee-bump-recovery", async (req, res) => {
+  const { limit } = FeeBumpRecoverySchema.parse(req.body ?? {});
+  const payouts = await getStuckPayouts(limit);
+  const results: Array<{ payoutId: string; status: "completed" | "failed" | "skipped" }> = [];
+
+  for (const payout of payouts) {
+    if (!payout.tx_hash) {
+      logger.warn("Skipping fee-bump recovery without an original transaction hash", {
+        payoutId: payout.id,
+      });
+      metrics.inc("payout.fee_bump.skipped_total", { reason: "missing_tx_hash" });
+      results.push({ payoutId: payout.id, status: "skipped" });
+      continue;
+    }
+
+    const maxFeeStroops = Math.min(5_000, 200 * 2 ** payout.fee_bump_attempts);
+    await updatePayoutFeeBumpStatus(payout.id, "fee_bump_pending", maxFeeStroops, payout.tx_hash);
+    logger.info("Attempting payout fee-bump recovery", {
+      payoutId: payout.id,
+      attempt: payout.fee_bump_attempts + 1,
+      maxFeeStroops,
+    });
+    metrics.inc("payout.fee_bump.attempt_total");
+
+    try {
+      const bumped = await feeBumpTransaction(
+        payout.tx_hash,
+        maxFeeStroops,
+        config.HOT_WALLET_SECRET,
+        config.STELLAR_NETWORK
+      );
+      await updatePayoutFeeBumpStatus(
+        payout.id,
+        "completed",
+        maxFeeStroops,
+        payout.tx_hash,
+        bumped.feeBumpHash
+      );
+      logger.info("Payout fee-bump recovery completed", {
+        payoutId: payout.id,
+        feeBumpTxHash: bumped.feeBumpHash,
+      });
+      metrics.inc("payout.fee_bump.success_total");
+      results.push({ payoutId: payout.id, status: "completed" });
+    } catch (error) {
+      await updatePayoutFeeBumpStatus(payout.id, "fee_bump_failed", maxFeeStroops, payout.tx_hash);
+      logger.error("Payout fee-bump recovery failed", {
+        payoutId: payout.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      metrics.inc("payout.fee_bump.failure_total");
+      results.push({ payoutId: payout.id, status: "failed" });
+    }
+  }
+
+  res.json({
+    attempted: results.filter((result) => result.status !== "skipped").length,
+    recovered: results.filter((result) => result.status === "completed").length,
+    failed: results.filter((result) => result.status === "failed").length,
+    skipped: results.filter((result) => result.status === "skipped").length,
+    results,
+  });
+});
 
 const ListUsersQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(25),
@@ -35,6 +107,7 @@ type AdminUserRow = {
   created_at: string;
   suspended_at: string | null;
   fraud_score: number;
+  fraud_score_overridden: boolean;
   total_payouts: number;
 };
 
@@ -90,7 +163,9 @@ router.get("/users", async (req, res) => {
               u.email,
               u.created_at,
               u.suspended_at,
-              COALESCE(ft.fraud_score, 0)::int AS fraud_score,
+              -- A manual override (#1010) takes precedence over the computed count.
+              COALESCE(u.fraud_score_override, ft.fraud_score, 0)::int AS fraud_score,
+              (u.fraud_score_override IS NOT NULL) AS fraud_score_overridden,
               COALESCE(pt.total_payouts, 0)::int AS total_payouts
        FROM users u
        LEFT JOIN fraud_totals ft ON ft.user_id = u.id
@@ -126,6 +201,7 @@ router.get("/users", async (req, res) => {
       createdAt: user.created_at,
       suspendedAt: user.suspended_at,
       fraudScore: user.fraud_score,
+      fraudScoreOverridden: user.fraud_score_overridden,
       totalPayouts: user.total_payouts,
     })),
     nextCursor,
@@ -334,14 +410,14 @@ router.post("/users/:id/suspend", async (req, res) => {
     );
 
     await client.query(
-      `INSERT INTO audit_log (action, entity_type, entity_id, metadata)
-       VALUES ('suspend', 'user', $1, $2::jsonb)`,
+      `INSERT INTO audit_log (actor_id, action, entity, entity_key, after)
+       VALUES ($1, 'suspend', 'user', $2, $3::jsonb)`,
       [
+        req.user!.sub,
         userId,
         JSON.stringify({
           reason: body.reason,
           duration_days: body.durationDays || null,
-          performed_by: req.user!.sub,
         }),
       ]
     );
@@ -367,6 +443,115 @@ router.post("/users/:id/suspend", async (req, res) => {
   } finally {
     client.release();
   }
+});
+
+// ── Dead-letter queue inspection / replay ──────────────────────────────────
+
+const DLQ_LIST_STATES = ["waiting", "active", "completed", "failed", "delayed"] as const;
+
+const DlqListQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+
+function getDlq(queueName: string) {
+  const dlq = Object.prototype.hasOwnProperty.call(DLQ_QUEUES, queueName)
+    ? DLQ_QUEUES[queueName]
+    : undefined;
+  const source = Object.prototype.hasOwnProperty.call(DLQ_SOURCE_QUEUES, queueName)
+    ? DLQ_SOURCE_QUEUES[queueName]
+    : undefined;
+  if (!dlq || !source) {
+    throw createError(`Unknown dead-letter queue '${queueName}'`, 404, "DLQ_NOT_FOUND");
+  }
+  return { dlq, source };
+}
+
+/**
+ * GET /admin/dlq/:queueName
+ * List dead-lettered jobs (newest first) so operators can inspect stuck
+ * payouts / referral bonuses / league jobs.
+ */
+router.get("/dlq/:queueName", async (req, res) => {
+  const { dlq } = getDlq(req.params.queueName);
+  const { limit } = DlqListQuerySchema.parse(req.query);
+
+  const jobs = await dlq.getJobs([...DLQ_LIST_STATES], 0, limit - 1, false);
+  res.set("Cache-Control", "no-store");
+  res.json({
+    queue: req.params.queueName,
+    jobs: jobs
+      .filter((job) => job != null)
+      .map((job) => {
+        const payload = job.data as DeadLetterPayload;
+        return {
+          id: String(job.id),
+          name: job.name,
+          timestamp: job.timestamp ? new Date(job.timestamp).toISOString() : null,
+          payload,
+        };
+      }),
+  });
+});
+
+/**
+ * POST /admin/dlq/:queueName/:jobId/replay
+ * Re-add a dead-lettered job's original payload to its source queue, then
+ * remove it from the DLQ. Every replay is audit logged.
+ */
+router.post("/dlq/:queueName/:jobId/replay", async (req, res) => {
+  const { dlq, source } = getDlq(req.params.queueName);
+  const { jobId } = z.object({ jobId: z.string().min(1).max(200) }).parse(req.params);
+
+  const job = await dlq.getJob(jobId);
+  if (!job) {
+    throw createError("Dead-lettered job not found", 404, "JOB_NOT_FOUND");
+  }
+
+  const payload = job.data as DeadLetterPayload;
+  const replayed = await source.add(payload.jobName ?? job.name, payload.data);
+
+  await query(
+    `INSERT INTO audit_log (actor_id, action, entity, entity_key, after)
+     VALUES ($1, 'dlq_job_replay', 'queue_job', $2, $3::jsonb)`,
+    [
+      req.user!.sub,
+      jobId,
+      JSON.stringify({
+        dlq: req.params.queueName,
+        sourceQueue: source.name,
+        dlqJobId: jobId,
+        replayedJobId: replayed.id ?? null,
+        originalJobId: payload.originalJobId ?? null,
+        jobName: payload.jobName,
+      }),
+    ]
+  );
+
+  try {
+    await job.remove();
+  } catch (err) {
+    logger.warn("Replayed DLQ job could not be removed from the DLQ", {
+      dlq: req.params.queueName,
+      jobId,
+      error: (err as Error).message,
+    });
+  }
+
+  logger.info("Dead-lettered job replayed by admin", {
+    dlq: req.params.queueName,
+    sourceQueue: source.name,
+    jobId,
+    replayedJobId: replayed.id,
+    adminId: req.user!.sub,
+  });
+
+  res.json({
+    success: true,
+    queue: req.params.queueName,
+    sourceQueue: source.name,
+    jobId,
+    replayedJobId: replayed.id ?? null,
+  });
 });
 
 /**

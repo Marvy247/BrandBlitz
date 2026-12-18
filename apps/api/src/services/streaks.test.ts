@@ -5,19 +5,31 @@ const mocks = vi.hoisted(() => ({
   setUserStreak: vi.fn(),
   repairUserStreak: vi.fn(),
   metricsInc: vi.fn(),
+  dispatchNotification: vi.fn(),
+  isNotificationCategoryEnabled: vi.fn(),
+  query: vi.fn(),
 }));
 
 vi.mock("../db/queries/users", () => ({
   getUserStreak: mocks.getUserStreak,
   setUserStreak: mocks.setUserStreak,
   repairUserStreak: mocks.repairUserStreak,
+  isNotificationCategoryEnabled: mocks.isNotificationCategoryEnabled,
 }));
 
 vi.mock("../lib/metrics", () => ({
   metrics: { inc: mocks.metricsInc },
 }));
 
-import { getStreak, repairStreak, updateStreak } from "./streaks";
+vi.mock("./notifications", () => ({
+  dispatchNotification: mocks.dispatchNotification,
+}));
+
+vi.mock("../db", () => ({
+  query: mocks.query,
+}));
+
+import { getStreak, getStreakDetail, repairStreak, updateStreak } from "./streaks";
 
 describe("streaks service", () => {
   beforeEach(() => {
@@ -192,5 +204,132 @@ describe("streaks service", () => {
       nextMilestone: 7,
       milestoneJustHit: false,
     });
+  });
+
+  // ── Streak-freeze grace period (#743) ────────────────────────────────────
+
+  it("preserves the streak when a user misses exactly STREAK_FREEZE_DAYS (1) day", async () => {
+    // Last played 2 days ago (diff = 2 = STREAK_FREEZE_DAYS + 1 → inside freeze window).
+    mocks.getUserStreak.mockResolvedValue({
+      id: "user-1",
+      streak: 7,
+      longest_streak: 7,
+      last_play_day: "2026-05-28",
+      streak_repairs_this_month: 0,
+      streak_repair_available: true,
+    });
+    mocks.setUserStreak.mockResolvedValue({
+      id: "user-1",
+      streak: 7,
+      longest_streak: 7,
+      last_play_day: "2026-05-30",
+      streak_repairs_this_month: 0,
+      streak_repair_available: true,
+    });
+
+    const result = await updateStreak("user-1", new Date("2026-05-30T10:00:00Z"));
+
+    // Streak should be PRESERVED at 7, not reset to 1.
+    expect(result.streak).toBe(7);
+    expect(mocks.setUserStreak).toHaveBeenCalledWith(
+      expect.objectContaining({ streak: 7, userId: "user-1" })
+    );
+  });
+
+  it("resets the streak when a user misses more than STREAK_FREEZE_DAYS (1) days", async () => {
+    // Last played 3 days ago (diff = 3 > STREAK_FREEZE_DAYS + 1 → freeze expired).
+    mocks.getUserStreak.mockResolvedValue({
+      id: "user-1",
+      streak: 10,
+      longest_streak: 10,
+      last_play_day: "2026-05-27",
+      streak_repairs_this_month: 0,
+      streak_repair_available: true,
+    });
+    mocks.setUserStreak.mockResolvedValue({
+      id: "user-1",
+      streak: 1,
+      longest_streak: 10,
+      last_play_day: "2026-05-30",
+      streak_repairs_this_month: 0,
+      streak_repair_available: false,
+    });
+
+    const result = await updateStreak("user-1", new Date("2026-05-30T10:00:00Z"));
+
+    expect(result.streak).toBe(1);
+    expect(mocks.setUserStreak).toHaveBeenCalledWith(
+      expect.objectContaining({ streak: 1 })
+    );
+  });
+
+  // ── streak_frozen reflects real state (#743) ─────────────────────────────
+
+  it("getStreakDetail returns streak_frozen: true when user is within the freeze window", async () => {
+    // Last played 2 days ago (1 missed day = exactly STREAK_FREEZE_DAYS).
+    mocks.getUserStreak.mockResolvedValue({
+      id: "user-1",
+      streak: 5,
+      longest_streak: 5,
+      last_play_day: "2026-05-28",
+      streak_repairs_this_month: 0,
+      streak_repair_available: true,
+    });
+
+    const result = await getStreakDetail("user-1", new Date("2026-05-30T10:00:00Z"));
+
+    expect(result.streak_frozen).toBe(true);
+  });
+
+  it("getStreakDetail returns streak_frozen: false when user played today", async () => {
+    mocks.getUserStreak.mockResolvedValue({
+      id: "user-1",
+      streak: 5,
+      longest_streak: 5,
+      last_play_day: "2026-05-30",
+      streak_repairs_this_month: 0,
+      streak_repair_available: true,
+    });
+
+    const result = await getStreakDetail("user-1", new Date("2026-05-30T10:00:00Z"));
+
+    expect(result.streak_frozen).toBe(false);
+  });
+
+  it("getStreakDetail returns streak_frozen: false when freeze window has expired (more than 1 missed day)", async () => {
+    // Last played 4 days ago (3 missed days > STREAK_FREEZE_DAYS).
+    mocks.getUserStreak.mockResolvedValue({
+      id: "user-1",
+      streak: 5,
+      longest_streak: 5,
+      last_play_day: "2026-05-26",
+      streak_repairs_this_month: 0,
+      streak_repair_available: true,
+    });
+
+    const result = await getStreakDetail("user-1", new Date("2026-05-30T10:00:00Z"));
+
+    // Freeze window has long passed; streak will reset on next play.
+    expect(result.streak_frozen).toBe(false);
+  });
+
+  // ── longest_streak reflects historical maximum (#742) ───────────────────
+
+  it("getStreakDetail returns the persisted longest_streak even after a streak break", async () => {
+    // User had a 20-day streak (persisted as longest_streak) but their current streak is only 3.
+    mocks.getUserStreak.mockResolvedValue({
+      id: "user-1",
+      streak: 3,
+      longest_streak: 20,
+      last_play_day: "2026-05-30",
+      streak_repairs_this_month: 0,
+      streak_repair_available: true,
+    });
+
+    const result = await getStreakDetail("user-1", new Date("2026-05-30T10:00:00Z"));
+
+    // longest_streak must reflect the historical maximum, not the current value.
+    expect(result.longest_streak).toBe(20);
+    expect(result.current_streak).toBe(3);
   });
 });

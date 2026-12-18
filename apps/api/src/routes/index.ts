@@ -2,6 +2,7 @@ import type { Express } from "express";
 import authRoutes from "./auth";
 import brandsRoutes from "./brands";
 import challengesRoutes from "./challenges";
+import challengeTemplatesRoutes from "./challenge-templates";
 import sessionsRoutes from "./sessions";
 import uploadRoutes from "./upload";
 import usersRoutes from "./users";
@@ -18,8 +19,10 @@ import adminPayoutsRoutes from "./admin/payouts";
 import adminStatsRoutes from "./admin/stats";
 import adminQueueStatsRoutes from "./admin/queue-stats";
 import adminWaitlistRoutes from "./admin/waitlist";
+import adminReferralsRoutes from "./admin/referrals";
 import adminRoutes from "./admin";
 import deleteAccountRoutes from "./me/delete-account";
+import exportDataRoutes from "./me/export-data";
 import docsRoutes from "./docs";
 import cspReportRoutes from "./csp-report";
 import legalRoutes from "./legal";
@@ -41,9 +44,11 @@ export function registerRoutes(app: Express): void {
   app.use("/auth", authRoutes);
   app.use("/brands", brandsRoutes);
   app.use("/challenges", challengesRoutes);
+  app.use("/challenge-templates", challengeTemplatesRoutes);
   app.use("/sessions", sessionsRoutes);
   app.use("/upload", uploadRoutes);
   app.use("/users", usersRoutes);
+  app.use("/api/users", usersRoutes);
   app.use("/leaderboard", leaderboardRoutes);
   app.use("/webhooks", webhooksRoutes);
   app.use("/leagues", leaguesRoutes);
@@ -57,6 +62,7 @@ export function registerRoutes(app: Express): void {
   app.use("/admin/payouts", adminPayoutsRoutes);
   app.use("/admin/stats", adminStatsRoutes);
   app.use("/admin/queue-stats", adminQueueStatsRoutes);
+  app.use("/admin/referrals", adminReferralsRoutes);
   app.use("/admin/waitlist", adminWaitlistRoutes);
   app.use("/admin/test", adminTestRoutes);
   // General admin endpoints (archive inspection, dead-letter queue triage).
@@ -64,5 +70,6 @@ export function registerRoutes(app: Express): void {
   // (/admin/dlq, /admin/archive/...) do not overlap with them.
   app.use("/admin", adminRoutes);
   app.use("/me/delete-account", deleteAccountRoutes);
+  app.use("/me/export", exportDataRoutes);
   app.use("/waitlist", waitlistRoutes);
 }

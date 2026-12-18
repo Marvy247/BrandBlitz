@@ -8,6 +8,7 @@ import {
 } from "../../db/queries/gdpr";
 import { revokeAllUserRefreshTokens } from "../../lib/tokens";
 import type { GdprErasureJobData } from "../gdpr-erasure.queue";
+import { forwardToDlq, gdprErasureDlqQueue } from "../dlq";
 
 const SHUTDOWN_TIMEOUT_MS = 30000; // 30 seconds
 
@@ -16,9 +17,7 @@ export const gdprErasureWorkerOptions = {
   concurrency: 1,
 } satisfies WorkerOptions;
 
-export async function processGdprErasureJob(
-  job: Job<GdprErasureJobData>
-): Promise<void> {
+export async function processGdprErasureJob(job: Job<GdprErasureJobData>): Promise<void> {
   const { userId, requestId } = job.data;
   logger.info("Processing GDPR erasure job", { jobId: job.id, userId });
 
@@ -44,11 +43,7 @@ export async function processGdprErasureJob(
 }
 
 export function createGdprErasureWorker(WorkerImpl: typeof Worker = Worker): Worker {
-  const worker = new WorkerImpl(
-    "gdpr-erasure",
-    processGdprErasureJob,
-    gdprErasureWorkerOptions
-  );
+  const worker = new WorkerImpl("gdpr-erasure", processGdprErasureJob, gdprErasureWorkerOptions);
 
   worker.on("completed", (job) => {
     logger.info("GDPR erasure job completed", { jobId: job.id });
@@ -59,6 +54,12 @@ export function createGdprErasureWorker(WorkerImpl: typeof Worker = Worker): Wor
       jobId: job?.id,
       error: err.message,
       attempts: job?.attemptsMade,
+    });
+    void forwardToDlq(gdprErasureDlqQueue, job, err).catch((dlqErr) => {
+      logger.error("Failed to forward GDPR erasure job to DLQ", {
+        jobId: job?.id,
+        error: (dlqErr as Error).message,
+      });
     });
   });
 

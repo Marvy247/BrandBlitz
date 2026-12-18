@@ -9,10 +9,7 @@ import {
   findUserLegalAcceptance,
   getAcceptedVersions,
 } from "../db/queries/legal";
-import {
-  GDPR_ERASURE_ACTION,
-  GDPR_ERASURE_CLEARED_COLUMNS,
-} from "../db/queries/gdpr";
+import { GDPR_ERASURE_ACTION, GDPR_ERASURE_CLEARED_COLUMNS } from "../db/queries/gdpr";
 
 const router = Router();
 
@@ -69,6 +66,13 @@ router.get("/:type/:version", async (req, res) => {
 router.post("/accept", authenticate, async (req, res) => {
   const { type, version } = AcceptSchema.parse(req.body);
 
+  const document = await getLegalDocumentByVersion(type, version);
+  if (!document) {
+    throw createError("Legal document version not found", 404, "LEGAL_VERSION_NOT_FOUND");
+  }
+
+  // Only the current published version is acceptable. Historical documents remain readable
+  // through GET /legal/:type/:version, but cannot satisfy the current consent requirement.
   const current = await getCurrentLegalDocument(type);
   if (current && current.version !== version) {
     throw createError(
@@ -91,12 +95,15 @@ router.get("/status", authenticate, async (req, res) => {
   const tos = await getCurrentLegalDocument("tos");
   const privacy = await getCurrentLegalDocument("privacy");
 
-  const [tosAcceptance, privacyAcceptance, tosAcceptedVersions, privacyAcceptedVersions] = await Promise.all([
-    tos ? findUserLegalAcceptance(req.user!.sub, "tos", tos.version) : Promise.resolve(null),
-    privacy ? findUserLegalAcceptance(req.user!.sub, "privacy", privacy.version) : Promise.resolve(null),
-    getAcceptedVersions(req.user!.sub, "tos"),
-    getAcceptedVersions(req.user!.sub, "privacy"),
-  ]);
+  const [tosAcceptance, privacyAcceptance, tosAcceptedVersions, privacyAcceptedVersions] =
+    await Promise.all([
+      tos ? findUserLegalAcceptance(req.user!.sub, "tos", tos.version) : Promise.resolve(null),
+      privacy
+        ? findUserLegalAcceptance(req.user!.sub, "privacy", privacy.version)
+        : Promise.resolve(null),
+      getAcceptedVersions(req.user!.sub, "tos"),
+      getAcceptedVersions(req.user!.sub, "privacy"),
+    ]);
 
   res.json({
     tos: {

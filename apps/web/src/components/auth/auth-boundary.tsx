@@ -7,10 +7,7 @@ interface State {
   error: Error | null;
 }
 
-export class AuthBoundary extends React.Component<
-  { children: React.ReactNode },
-  State
-> {
+export class AuthBoundary extends React.Component<{ children: React.ReactNode }, State> {
   state: State = { hasError: false, error: null };
 
   static getDerivedStateFromError(error: Error): State {
@@ -22,7 +19,9 @@ export class AuthBoundary extends React.Component<
     // Report to Sentry when installed — dynamic import so the app works without it
     import("@sentry/nextjs")
       .then(({ captureException }) => captureException(error))
-      .catch(() => {});
+      .catch((reportError: unknown) => {
+        console.error("[AuthBoundary] failed to report error to Sentry:", reportError);
+      });
   }
 
   render() {

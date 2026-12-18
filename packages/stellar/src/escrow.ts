@@ -1,19 +1,23 @@
 import {
   Address,
+  authorizeEntry,
   Contract,
   Keypair,
   Networks,
   Operation,
   SorobanDataBuilder,
+  Transaction,
   TransactionBuilder,
-  Asset,
+  Horizon,
+  rpc,
   nativeToScVal,
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
-import { Server as HorizonServer } from "@stellar/stellar-sdk/lib/horizon";
-import { Server as SorobanServer } from "@stellar/stellar-sdk/lib/soroban";
 import { withRetry, type RetryOptions } from "./client";
+
+/** How many ledgers a signed Soroban address authorization stays valid for. */
+const AUTH_ENTRY_VALIDITY_LEDGERS = 100;
 
 export interface EscrowRecipient {
   address: string;
@@ -28,6 +32,26 @@ export interface EscrowConfig {
 }
 
 /**
+ * Builds the ScVal key for a unit variant of the contract's `#[contracttype] enum DataKey`.
+ * soroban-sdk encodes unit variants as a one-element vector holding the variant name.
+ */
+function dataKeyUnitVariant(name: string): xdr.ScVal {
+  return xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(name)]);
+}
+
+/**
+ * Turns a failed transaction simulation into an error that names the operation and,
+ * for authorization failures, says which party did not authorise the call.
+ */
+function explainSimulationError(operation: string, error: unknown): Error {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/require_auth|authoriz|authoris|\bauth\b/i.test(message)) {
+    return new Error(`${operation} rejected: the admin did not authorise this call (${message})`);
+  }
+  return new Error(`${operation} simulation failed: ${message}`);
+}
+
+/**
  * Soroban Escrow Contract Wrapper
  *
  * Wraps initialize, deposit, settle, and refund calls to the USDC escrow contract.
@@ -35,20 +59,23 @@ export interface EscrowConfig {
  */
 export class EscrowClient {
   private contract: Contract;
-  private horizonServer: HorizonServer;
-  private sorobanServer: SorobanServer;
+  private horizonServer: Horizon.Server;
+  private sorobanServer: rpc.Server;
   private networkPassphrase: string;
 
   constructor(config: EscrowConfig) {
     this.contract = new Contract(config.contractId);
-    this.horizonServer = new HorizonServer(config.horizonUrl);
-    this.sorobanServer = new SorobanServer(config.sorobanUrl);
+    this.horizonServer = new Horizon.Server(config.horizonUrl);
+    this.sorobanServer = new rpc.Server(config.sorobanUrl);
     this.networkPassphrase = config.networkPassphrase;
   }
 
   /**
    * Initialize the escrow contract for a challenge.
    * Called once per challenge to set up the contract instance.
+   *
+   * Authorization: the contract's `initialize` does not call `require_auth`, so no
+   * authorization entry is attached. The signer only pays the fee.
    *
    * @param admin - BrandBlitz hot-wallet address (authorized to settle/refund)
    * @param usdcTokenAddress - USDC SAC contract address on this network
@@ -82,11 +109,12 @@ export class EscrowClient {
       .setTimeout(300)
       .build();
 
-    tx.sign(signer);
-    const result = await withRetry(
-      () => this.sorobanServer.sendTransaction(tx),
-      { maxAttempts: 5, baseDelayMs: 250, maxDelayMs: 30_000 }
-    );
+    const prepared = await this.prepareAndSign(tx, signer, "Initialize");
+    const result = await withRetry(() => this.sorobanServer.sendTransaction(prepared), {
+      maxAttempts: 5,
+      baseDelayMs: 250,
+      maxDelayMs: 30_000,
+    });
 
     if (result.status === "ERROR") {
       throw new Error(`Initialize failed: ${result.error_details}`);
@@ -99,15 +127,17 @@ export class EscrowClient {
    * Deposit USDC into the escrow contract.
    * Called by the brand to fund the prize pool.
    *
+   * The authorization entries are not hand-built: simulation reports the
+   * entries the contract requires, and each depositor entry is signed through
+   * the SDK's authorizeEntry over the real authorization preimage.
+   * Authorization: the depositor must sign (`depositor.require_auth()` on the contract),
+   * so an explicit address credential is attached.
+   *
    * @param depositor - Brand address (must have approved USDC for contract)
    * @param amountStroops - Amount in stroops (1 USDC = 10^7 stroops)
    * @param signerSecret - Depositor's secret key for signing
    */
-  async deposit(
-    depositor: string,
-    amountStroops: bigint,
-    signerSecret: string
-  ): Promise<string> {
+  async deposit(depositor: string, amountStroops: bigint, signerSecret: string): Promise<string> {
     const signer = Keypair.fromSecret(signerSecret);
     const account = await this.horizonServer.loadAccount(signer.publicKey());
 
@@ -122,50 +152,18 @@ export class EscrowClient {
             new Address(depositor).toScVal(),
             nativeToScVal(Number(amountStroops), { type: "i128" })
           ),
-          auth: [
-            {
-              credentials: xdr.SorobanCredentials.sorobanAddressCredentials(
-                new Address(depositor).toScVal(),
-                BigInt(0),
-                xdr.Int64.fromString("0"),
-                xdr.SignerKey.signerKeyTypeEd25519(
-                  Keypair.fromSecret(signerSecret).rawPublicKey()
-                ),
-                xdr.Int64.fromString("0"),
-                xdr.SorobanSignaturePayload.sorobanSignaturePayloadEnvelope(
-                  xdr.EnvelopeTypeTx.txTypeTransaction(),
-                  xdr.TransactionEnvelope.txTypeV0(
-                    xdr.TransactionV0Envelope.create({
-                      tx: xdr.TransactionV0.create({
-                        sourceAccountEd25519: Keypair.fromSecret(signerSecret)
-                          .rawPublicKey(),
-                        fee: 100000,
-                        seqNum: xdr.SequenceNumber.create(BigInt(0)),
-                        timeBounds: xdr.TimeBounds.create({
-                          minTime: xdr.Uint64.fromString("0"),
-                          maxTime: xdr.Uint64.fromString("0"),
-                        }),
-                        memo: xdr.Memo.memoNone(),
-                        operations: [],
-                        ext: xdr.TransactionV0Ext.v0(),
-                      }),
-                      signatures: [],
-                    })
-                  )
-                )
-              ),
-            },
-          ],
+          auth: [],
         })
       )
       .setTimeout(300)
       .build();
 
-    tx.sign(signer);
-    const result = await withRetry(
-      () => this.sorobanServer.sendTransaction(tx),
-      { maxAttempts: 5, baseDelayMs: 250, maxDelayMs: 30_000 }
-    );
+    const prepared = await this.prepareAndSign(tx, signer, "Deposit");
+    const result = await withRetry(() => this.sorobanServer.sendTransaction(prepared), {
+      maxAttempts: 5,
+      baseDelayMs: 250,
+      maxDelayMs: 30_000,
+    });
 
     if (result.status === "ERROR") {
       throw new Error(`Deposit failed: ${result.error_details}`);
@@ -178,6 +176,11 @@ export class EscrowClient {
    * Settle the escrow by distributing USDC to winners.
    * Called by the backend after challenge ends to pay out winners.
    *
+   * Authorization: the contract calls `admin.require_auth()`. The transaction is simulated
+   * and prepared before signing, so the auth entry for the admin is filled in from the
+   * simulation. If the admin does not authorise the call, this throws a readable error
+   * instead of the generic "Settle failed".
+   *
    * @param recipients - Array of (address, amountStroops) pairs
    * @param signerSecret - Hot-wallet secret key for signing
    */
@@ -187,10 +190,7 @@ export class EscrowClient {
 
     // Convert recipients to Soroban format
     const recipientScVals = recipients.map((r) =>
-      nativeToScVal(
-        [new Address(r.address).toScVal(), Number(r.amountStroops)],
-        { type: "vec" }
-      )
+      nativeToScVal([new Address(r.address).toScVal(), Number(r.amountStroops)], { type: "vec" })
     );
 
     const tx = new TransactionBuilder(account, {
@@ -199,21 +199,19 @@ export class EscrowClient {
     })
       .addOperation(
         Operation.invokeHostFunction({
-          func: this.contract.call(
-            "settle",
-            nativeToScVal(recipientScVals, { type: "vec" })
-          ),
+          func: this.contract.call("settle", nativeToScVal(recipientScVals, { type: "vec" })),
           auth: [],
         })
       )
       .setTimeout(300)
       .build();
 
-    tx.sign(signer);
-    const result = await withRetry(
-      () => this.sorobanServer.sendTransaction(tx),
-      { maxAttempts: 5, baseDelayMs: 250, maxDelayMs: 30_000 }
-    );
+    const prepared = await this.prepareAndSign(tx, signer, "Settle");
+    const result = await withRetry(() => this.sorobanServer.sendTransaction(prepared), {
+      maxAttempts: 5,
+      baseDelayMs: 250,
+      maxDelayMs: 30_000,
+    });
 
     if (result.status === "ERROR") {
       throw new Error(`Settle failed: ${result.error_details}`);
@@ -223,44 +221,179 @@ export class EscrowClient {
   }
 
   /**
-   * View: Get the current escrowed balance.
+   * Refund the full balance back to the depositor.
+   * Called by admin for cancelled challenges.
+   *
+   * Authorization: the contract calls `admin.require_auth()`. The transaction is simulated and
+   * prepared before signing, the same as `settle`.
+   *
+   * @param signerSecret - Admin hot-wallet secret key for signing
    */
-  async getBalance(): Promise<bigint> {
-    const result = await withRetry(
+  async refund(signerSecret: string): Promise<string> {
+    const signer = Keypair.fromSecret(signerSecret);
+    const account = await this.horizonServer.loadAccount(signer.publicKey());
+
+    const tx = new TransactionBuilder(account, {
+      fee: "100000",
+      networkPassphrase: this.networkPassphrase,
+    })
+      .addOperation(
+        Operation.invokeHostFunction({
+          func: this.contract.call("refund"),
+          auth: [],
+        })
+      )
+      .setTimeout(300)
+      .build();
+
+    const prepared = await this.prepareAndSign(tx, signer, "Refund");
+    const result = await withRetry(() => this.sorobanServer.sendTransaction(prepared), {
+      maxAttempts: 5,
+      baseDelayMs: 250,
+      maxDelayMs: 30_000,
+    });
+
+    if (result.status === "ERROR") {
+      throw new Error(`Refund failed: ${result.error_details}`);
+    }
+
+    return result.hash;
+  }
+
+  /**
+   * Simulate the built transaction, attach the resulting footprint, resource fee and
+   * auth entries, sign the signer's authorizations, then sign the transaction.
+   * Soroban rejects invocations that skip this step.
+   */
+  private async prepareAndSign(
+    tx: Transaction,
+    signer: Keypair,
+    operation: string
+  ): Promise<Transaction> {
+    // Not retried: a simulation failure is deterministic. Authorization failures get a readable error.
+    const prepared = (await this.sorobanServer.prepareTransaction(tx).catch((e: unknown) => {
+      throw explainSimulationError(operation, e);
+    })) as Transaction;
+
+    const authorized = await this.authorizeSignerEntries(prepared, signer);
+    authorized.sign(signer);
+    return authorized;
+  }
+
+  /**
+   * Sign every address-credential authorization entry that belongs to the signer.
+   * Entries using source-account credentials are authorized by the transaction signature
+   * itself, so they are left untouched.
+   */
+  private async authorizeSignerEntries(tx: Transaction, signer: Keypair): Promise<Transaction> {
+    const envelope = tx.toEnvelope();
+    let validUntilLedger: number | undefined;
+    let changed = false;
+
+    for (const operation of envelope.v1().tx().operations()) {
+      const body = operation.body();
+      if (body.switch() !== xdr.OperationType.invokeHostFunction()) {
+        continue;
+      }
+
+      const invoke = body.invokeHostFunctionOp();
+      const signedEntries: xdr.SorobanAuthorizationEntry[] = [];
+
+      for (const entry of invoke.auth()) {
+        const credentials = entry.credentials();
+        const isSignerAddress =
+          credentials.switch() === xdr.SorobanCredentialsType.sorobanCredentialsAddress() &&
+          Address.fromScAddress(credentials.address().address()).toString() === signer.publicKey();
+
+        if (!isSignerAddress) {
+          signedEntries.push(entry);
+          continue;
+        }
+
+        if (validUntilLedger === undefined) {
+          const latest = await this.sorobanServer.getLatestLedger();
+          validUntilLedger = latest.sequence + AUTH_ENTRY_VALIDITY_LEDGERS;
+        }
+
+        signedEntries.push(
+          await authorizeEntry(entry, signer, validUntilLedger, this.networkPassphrase)
+        );
+        changed = true;
+      }
+
+      invoke.auth(signedEntries);
+    }
+
+    if (!changed) {
+      return tx;
+    }
+
+    return new Transaction(envelope.toXDR("base64"), this.networkPassphrase);
+  }
+
+  /**
+   * Reads a `DataKey` value. The contract writes these to instance storage, which is
+   * held inside the contract-instance ledger entry rather than under its own key. A
+   * per-key lookup therefore never finds them. Returns null when the key is unset.
+   */
+  private async readInstanceValue(variant: string): Promise<xdr.ScVal | null> {
+    const instance = await withRetry(
       () =>
         this.sorobanServer.getContractData(
           this.contract.address().contractId(),
-          xdr.ScVal.scValTypeSymbol(Buffer.from("balance"))
+          xdr.ScVal.scvLedgerKeyContractInstance()
         ),
       { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 5_000 }
     );
 
-    if (!result) {
+    if (!instance) {
+      return null;
+    }
+
+    const storage = instance.val.instance().storage();
+    if (!storage) {
+      return null;
+    }
+
+    const wanted = dataKeyUnitVariant(variant).toXDR("base64");
+    const entry = storage.find((e) => e.key().toXDR("base64") === wanted);
+    return entry ? entry.val() : null;
+  }
+
+  /**
+   * View: Get the current escrowed balance.
+   */
+  async getBalance(): Promise<bigint> {
+    const value = await this.readInstanceValue("Balance");
+    if (!value) {
       return 0n;
     }
 
-    const balance = scValToNative(result.val);
-    return BigInt(balance as number);
+    return BigInt(scValToNative(value) as number | bigint);
   }
 
   /**
    * View: Check if the escrow has been settled or refunded.
    */
   async isSettled(): Promise<boolean> {
-    const result = await withRetry(
-      () =>
-        this.sorobanServer.getContractData(
-          this.contract.address().contractId(),
-          xdr.ScVal.scValTypeSymbol(Buffer.from("settled"))
-        ),
-      { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 5_000 }
-    );
-
-    if (!result) {
+    const value = await this.readInstanceValue("Settled");
+    if (!value) {
       return false;
     }
 
-    return scValToNative(result.val) as boolean;
+    return scValToNative(value) as boolean;
+  }
+
+  /**
+   * View: Get the challenge memo string (returns empty string if uninitialized).
+   */
+  async getMemo(): Promise<string> {
+    const value = await this.readInstanceValue("Memo");
+    if (!value) {
+      return "";
+    }
+
+    return scValToNative(value) as string;
   }
 
   /**
@@ -268,6 +401,8 @@ export class EscrowClient {
    * External signers review and co-sign offline before submission.
    *
    * @param operation - "withdraw" | "close_escrow" | "distribute"
+   *   - `close_escrow` finalizes the Soroban escrow by invoking the contract's
+   *     `refund` entrypoint (remaining balance → depositor, escrow marked settled).
    * @param operationData - Operation-specific parameters
    * @param adminSecret - Admin/hot-wallet secret for signing
    * @returns { xdrUnsigned, operationHash } for external co-signing
@@ -288,22 +423,21 @@ export class EscrowClient {
 
     // Build operation based on type
     if (operation === "withdraw") {
-      // Withdraw amount from escrow back to initiator
-      const { amount } = operationData as { amount: bigint };
-      tx.addOperation(
-        Operation.payment({
-          destination: signer.publicKey(),
-          asset: new Asset("USDC", "GA5ZSEJYB37JRC5AVCIA5MOP4IYCGWTR5JUDLBLUKE4T2EP5GQWFQH2"),
-          amount: (Number(amount) / 1e7).toString(),
-        })
-      );
+      // The escrow contract has no withdraw entrypoint. The previous classic self-payment
+      // never touched escrowed funds and used the public network's USDC issuer on every
+      // network. Fail closed until the contract gains a real withdraw entrypoint.
+      throw new Error("withdraw is not supported: the escrow contract has no withdraw entrypoint");
     } else if (operation === "close_escrow") {
-      // Close escrow account and return reserves
-      tx.addOperation(
-        Operation.accountMerge({
-          destination: signer.publicKey(),
-        })
-      );
+      // Close (finalize) the Soroban escrow contract instance.
+      //
+      // The escrow lives in a Soroban contract, not a dedicated classic account,
+      // so a classic `accountMerge` is the wrong primitive: merging the admin
+      // signer's account into itself is rejected on-chain (ACCOUNT_MERGE_MALFORMED)
+      // and would never touch the contract anyway. The contract's only
+      // finalization entrypoint is `refund`, which returns the remaining balance
+      // to the recorded depositor and marks the escrow as settled/closed.
+      // `Contract.call` already yields a complete invokeHostFunction operation.
+      tx.addOperation(this.contract.call("refund"));
     } else if (operation === "distribute") {
       // Distribute to multiple recipients (via Soroban call)
       const { recipients } = operationData as {
@@ -311,32 +445,26 @@ export class EscrowClient {
       };
 
       const recipientScVals = recipients.map((r) =>
-        nativeToScVal(
-          [new Address(r.address).toScVal(), Number(r.amount)],
-          { type: "vec" }
-        )
+        nativeToScVal([new Address(r.address).toScVal(), Number(r.amount)], { type: "vec" })
       );
 
       tx.addOperation(
         Operation.invokeHostFunction({
-          func: this.contract.call(
-            "settle",
-            nativeToScVal(recipientScVals, { type: "vec" })
-          ),
+          func: this.contract.call("settle", nativeToScVal(recipientScVals, { type: "vec" })),
           auth: [],
         })
       );
+    } else {
+      throw new Error(`Unsupported admin operation: ${String(operation)}`);
     }
 
     const built = tx.setTimeout(300).build();
 
     // DO NOT SIGN YET - this is for external co-signers
     const xdrUnsigned = built.toEnvelope().toXDR("base64");
-    
+
     // Hash for signing attestation
-    const hash = createHash("sha256")
-      .update(xdrUnsigned, "utf-8")
-      .digest("hex");
+    const hash = createHash("sha256").update(xdrUnsigned, "utf-8").digest("hex");
 
     return { xdrUnsigned, operationHash: hash };
   }

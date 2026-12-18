@@ -1,8 +1,11 @@
 import { query } from "../index";
+import { redis } from "../../lib/redis";
+import type { QueryResult, QueryResultRow } from "pg";
 import { usdcToStroops } from "../../lib/usdc";
 import { encodeCursor, buildCursorWhereSimple, decodeCursorSafe } from "../pagination";
 
 export type ChallengeStatus =
+  | "draft"
   | "pending_deposit"
   | "active"
   | "ended"
@@ -10,6 +13,7 @@ export type ChallengeStatus =
   | "payout_failed"
   | "cancelled"
   | "refunded";
+export type RefundPolicy = "full" | "partial_percentage" | "none_after_start";
 
 export interface Challenge {
   id: string;
@@ -24,16 +28,38 @@ export interface Challenge {
   primary_color?: string | null;
   secondary_color?: string | null;
   status: ChallengeStatus;
+  payout_schedule?: "instant" | "batched";
   deposit_tx_hash: string | null;
   deposit_confirmations: number;
   payout_tx_hashes: string[] | null;
   max_players: number | null;
-  starts_at: string;
+  starts_at: string | null;
   ends_at: string | null;
   reported_count: number;
   deleted_at: string | null;
   created_at: string;
   challenge_license_id?: string | null;
+  is_gallery_template?: boolean;
+  gallery_opted_in_at?: string | null;
+  refund_policy?: RefundPolicy;
+  refund_percentage?: string;
+}
+
+export interface GalleryTemplate {
+  id: string;
+  brand_id: string;
+  brand_name: string;
+  logo_url: string | null;
+  primary_color: string | null;
+  secondary_color: string | null;
+  pool_amount_usdc: string;
+  ends_at: string | null;
+  gallery_opted_in_at: string;
+  // performance stats from sessions
+  completed_sessions: number;
+  avg_score: number;
+  completion_rate_pct: number;
+  unique_participants: number;
 }
 
 export interface ChallengeQuestion {
@@ -43,7 +69,6 @@ export interface ChallengeQuestion {
   question_type: "which_brand" | "which_tagline" | "which_product";
   prompt_type: "logo" | "productImage1" | "tagline";
   question_text: string;
-  correct_answer: string;
   option_a: string;
   option_b: string;
   option_c: string;
@@ -59,21 +84,25 @@ export async function createChallenge(data: {
   maxPlayers?: number;
   endsAt?: string;
   licenseId?: string;
+  refundPolicy?: RefundPolicy;
+  refundPercentage?: number;
 }): Promise<Challenge> {
   const result = await query<Challenge>(
     `INSERT INTO challenges
        (brand_id, challenge_id, deposit_memo, pool_amount_stroops, max_players, ends_at,
-        challenge_license_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7)
+        challenge_license_id, refund_policy, refund_percentage)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
      RETURNING *, (pool_amount_stroops::numeric / 10000000)::numeric(20,7)::text AS pool_amount_usdc`,
     [
       data.brandId,
       data.challengeId,
-      data.depositMemo ?? data.challengeId,
+      data.draft ? null : (data.depositMemo ?? data.challengeId),
       usdcToStroops(data.poolAmountUsdc),
       data.maxPlayers ?? null,
       data.endsAt ?? null,
       data.licenseId ?? null,
+      data.refundPolicy ?? "full",
+      data.refundPercentage ?? 100,
     ]
   );
   return result.rows[0];
@@ -97,7 +126,11 @@ export async function getChallengeByDepositTxHash(txHash: string): Promise<Chall
 
 export async function getChallengeById(id: string): Promise<Challenge | null> {
   const result = await query<Challenge>(
-    "SELECT *, (pool_amount_stroops::numeric / 10000000)::numeric(20,7)::text AS pool_amount_usdc FROM challenges WHERE id = $1 AND deleted_at IS NULL",
+    `SELECT c.*, (c.pool_amount_stroops::numeric / 10000000)::numeric(20,7)::text AS pool_amount_usdc,
+            b.name as brand_name, b.logo_url, b.primary_color, b.secondary_color
+     FROM challenges c
+     LEFT JOIN brands b ON c.brand_id = b.id
+     WHERE c.id = $1 AND c.deleted_at IS NULL`,
     [id]
   );
   return result.rows[0] ?? null;
@@ -112,13 +145,37 @@ export async function getChallengeByIdAny(
   id: string
 ): Promise<(Challenge & { archived: boolean }) | null> {
   const result = await query<Challenge & { archived: boolean }>(
-    `SELECT *, false AS archived FROM challenges WHERE id = $1 AND deleted_at IS NULL
+    `SELECT c.*, (c.pool_amount_stroops::numeric / 10000000)::numeric(20,7)::text AS pool_amount_usdc,
+            b.name as brand_name, b.logo_url, b.primary_color, b.secondary_color,
+            false AS archived
+     FROM challenges c
+     LEFT JOIN brands b ON c.brand_id = b.id
+     WHERE c.id = $1 AND c.deleted_at IS NULL
      UNION ALL
-     SELECT *, true AS archived FROM challenges_archive WHERE id = $1
+     SELECT ca.*, (ca.pool_amount_stroops::numeric / 10000000)::numeric(20,7)::text AS pool_amount_usdc,
+            b.name as brand_name, b.logo_url, b.primary_color, b.secondary_color,
+            true AS archived
+     FROM challenges_archive ca
+     LEFT JOIN brands b ON ca.brand_id = b.id
+     WHERE ca.id = $1
      LIMIT 1`,
     [id]
   );
   return result.rows[0] ?? null;
+}
+
+export async function getEndedBatchedChallenges(): Promise<Challenge[]> {
+  const result = await query<Challenge>(
+    `SELECT c.*, (c.pool_amount_stroops::numeric / 10000000)::numeric(20,7)::text AS pool_amount_usdc,
+            b.name as brand_name, b.logo_url, b.primary_color, b.secondary_color
+     FROM challenges c
+     LEFT JOIN brands b ON c.brand_id = b.id
+     WHERE c.status = 'ended'
+       AND c.payout_schedule = 'batched'
+       AND c.deleted_at IS NULL
+     ORDER BY c.created_at ASC`
+  );
+  return result.rows;
 }
 
 export async function getActiveChallengesCursor(
@@ -194,10 +251,11 @@ export async function getFilteredChallenges(opts: {
   status?: "active" | "upcoming" | "ended";
   minPoolUsdc?: number;
   endBefore?: string;
+  tagSlug?: string;
   cursor?: string;
   limit?: number;
 }): Promise<{ challenges: Challenge[]; nextCursor: string | null }> {
-  const { status, minPoolUsdc, endBefore, cursor, limit = 20 } = opts;
+  const { status, minPoolUsdc, endBefore, tagSlug, cursor, limit = 20 } = opts;
 
   const conditions: string[] = ["c.deleted_at IS NULL", "b.deleted_at IS NULL"];
   const params: unknown[] = [];
@@ -222,6 +280,17 @@ export async function getFilteredChallenges(opts: {
   if (endBefore) {
     params.push(endBefore);
     conditions.push(`c.ends_at < $${params.length}`);
+  }
+
+  if (tagSlug) {
+    params.push(tagSlug);
+    conditions.push(
+      `EXISTS (
+         SELECT 1 FROM challenge_tag_map m
+         JOIN challenge_tags t ON t.id = m.tag_id
+         WHERE m.challenge_id = c.id AND t.slug = $${params.length}
+       )`
+    );
   }
 
   if (cursor) {
@@ -264,7 +333,7 @@ export async function getChallengesByBrandId(
       "DESC",
       cursorValues.created_at,
       cursorValues.id as string,
-      3
+      2
     );
     whereExtra = clause;
     params.push(cursorValues.created_at, cursorValues.id);
@@ -448,6 +517,30 @@ export async function restoreChallenge(id: string): Promise<void> {
   await query("UPDATE challenges SET deleted_at = NULL, updated_at = NOW() WHERE id = $1", [id]);
 }
 
+/**
+ * Activate a challenge from a confirmed deposit, but only while it is still pending.
+ *
+ * The status guard makes this a compare-and-set. When two deliveries race for the
+ * same challenge, Postgres row-locks the UPDATE; the second one re-checks
+ * `status = 'pending_deposit'` after the first commits and matches zero rows.
+ * `deposit_tx_hash` is UNIQUE, so a transaction already attached to a different
+ * challenge raises 23505 rather than activating twice. Callers map that error to
+ * a duplicate response.
+ *
+ * @returns true if this call activated the challenge, false if it was no longer pending.
+ */
+export async function activateChallengeFromDeposit(id: string, depositTx: string): Promise<boolean> {
+  const result = await query(
+    "UPDATE challenges SET status = 'active', deposit_tx_hash = $2 WHERE id = $1 AND status = 'pending_deposit' AND deleted_at IS NULL",
+    [id, depositTx]
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+export function challengeDetailCacheKey(id: string): string {
+  return `challenge:detail:${id}`;
+}
+
 export async function updateChallengeStatus(
   id: string,
   status: ChallengeStatus,
@@ -467,6 +560,14 @@ export async function updateChallengeStatus(
     ]);
   } else {
     await query("UPDATE challenges SET status = $1 WHERE id = $2", [status, id]);
+  }
+
+  // Drop the cached GET /challenges/:id payload so the new status is visible
+  // immediately instead of after the 60s TTL (#721). Never fails the update.
+  try {
+    await redis.del(challengeDetailCacheKey(id));
+  } catch {
+    // cache invalidation is best-effort
   }
 
   try {
@@ -490,15 +591,14 @@ export async function insertChallengeQuestions(
     await query(
       `INSERT INTO challenge_questions
          (challenge_id, round, question_type, prompt_type, question_text,
-          correct_answer, option_a, option_b, option_c, option_d, correct_option)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          option_a, option_b, option_c, option_d, correct_option)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
       [
         q.challenge_id,
         q.round,
         q.question_type,
         q.prompt_type,
         q.question_text,
-        q.correct_answer,
         q.option_a,
         q.option_b,
         q.option_c,
@@ -527,8 +627,8 @@ export async function insertChallengeQuestion(
   const result = await query<ChallengeQuestion>(
     `INSERT INTO challenge_questions
        (challenge_id, round, question_type, prompt_type, question_text,
-        correct_answer, option_a, option_b, option_c, option_d, correct_option)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        option_a, option_b, option_c, option_d, correct_option)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
      RETURNING *`,
     [
       question.challenge_id,
@@ -536,7 +636,6 @@ export async function insertChallengeQuestion(
       question.question_type,
       question.prompt_type,
       question.question_text,
-      question.correct_answer,
       question.option_a,
       question.option_b,
       question.option_c,
@@ -593,4 +692,140 @@ export async function getDepositConfirmations(challengeId: string): Promise<numb
     [challengeId]
   );
   return result.rows[0]?.deposit_confirmations ?? null;
+}
+
+/**
+ * Get public gallery of top-performing challenges that brands have opted in.
+ * Includes aggregate performance stats. Does NOT expose escrow/participant PII.
+ */
+export async function getGalleryTemplates(opts: {
+  limit?: number;
+  cursor?: string;
+}): Promise<{ templates: GalleryTemplate[]; nextCursor: string | null }> {
+  const { limit = 20, cursor } = opts;
+
+  const params: unknown[] = [];
+  let cursorClause = "";
+  if (cursor) {
+    params.push(cursor);
+    cursorClause = `AND c.id > $${params.length}::uuid`;
+  }
+  params.push(limit + 1);
+
+  const result = await query<GalleryTemplate>(
+    `SELECT
+       c.id,
+       c.brand_id,
+       b.name                                                    AS brand_name,
+       b.logo_url,
+       b.primary_color,
+       b.secondary_color,
+       (c.pool_amount_stroops::numeric / 10000000)::numeric(20,7)::text AS pool_amount_usdc,
+       c.ends_at,
+       c.gallery_opted_in_at::text                              AS gallery_opted_in_at,
+       COUNT(gs.id) FILTER (WHERE gs.status = 'completed')::int AS completed_sessions,
+       COALESCE(ROUND(AVG(gs.total_score)::numeric, 2), 0)::float8 AS avg_score,
+       CASE WHEN COUNT(gs.id) = 0 THEN 0
+            ELSE ROUND(COUNT(gs.id) FILTER (WHERE gs.status = 'completed') * 100.0 / COUNT(gs.id), 2)::float8
+       END                                                       AS completion_rate_pct,
+       COUNT(DISTINCT gs.user_id)::int                          AS unique_participants
+     FROM challenges c
+     JOIN brands b ON b.id = c.brand_id
+     LEFT JOIN game_sessions gs ON gs.challenge_id = c.id
+     WHERE c.is_gallery_template = TRUE
+       AND c.deleted_at IS NULL
+       AND b.deleted_at IS NULL
+       AND c.status IN ('settled', 'ended', 'payout_failed')
+       ${cursorClause}
+     GROUP BY c.id, b.name, b.logo_url, b.primary_color, b.secondary_color
+     ORDER BY completed_sessions DESC, c.id ASC
+     LIMIT $${params.length}`,
+    params
+  );
+
+  const hasMore = result.rows.length > limit;
+  const templates = result.rows.slice(0, limit);
+  const nextCursor = hasMore && templates.length > 0 ? templates[templates.length - 1].id : null;
+  return { templates, nextCursor };
+}
+
+/**
+ * Opt a completed/settled challenge into the public gallery.
+ * Returns null if the challenge is not found, not in an ended status,
+ * or does not belong to the given brand.
+ */
+export async function optChallengeIntoGallery(
+  challengeId: string,
+  brandId: string
+): Promise<Challenge | null> {
+  const result = await query<Challenge>(
+    `UPDATE challenges
+     SET is_gallery_template = TRUE,
+         gallery_opted_in_at = NOW(),
+         updated_at           = NOW()
+     WHERE id = $1
+       AND brand_id = $2
+       AND status IN ('settled', 'ended', 'payout_failed')
+       AND deleted_at IS NULL
+     RETURNING *,
+       (pool_amount_stroops::numeric / 10000000)::numeric(20,7)::text AS pool_amount_usdc`,
+    [challengeId, brandId]
+  );
+  return result.rows[0] ?? null;
+}
+
+/**
+ * Opt a challenge out of the gallery (undo).
+ */
+export async function optChallengeOutOfGallery(
+  challengeId: string,
+  brandId: string
+): Promise<Challenge | null> {
+  const result = await query<Challenge>(
+    `UPDATE challenges
+     SET is_gallery_template = FALSE,
+         gallery_opted_in_at = NULL,
+         updated_at           = NOW()
+     WHERE id = $1
+       AND brand_id = $2
+       AND deleted_at IS NULL
+     RETURNING *,
+       (pool_amount_stroops::numeric / 10000000)::numeric(20,7)::text AS pool_amount_usdc`,
+    [challengeId, brandId]
+  );
+  return result.rows[0] ?? null;
+}
+
+/**
+ * Fetch a single gallery template by id (must be opted in and ended).
+ */
+export async function getGalleryTemplateById(id: string): Promise<GalleryTemplate | null> {
+  const result = await query<GalleryTemplate>(
+    `SELECT
+       c.id,
+       c.brand_id,
+       b.name                                                    AS brand_name,
+       b.logo_url,
+       b.primary_color,
+       b.secondary_color,
+       (c.pool_amount_stroops::numeric / 10000000)::numeric(20,7)::text AS pool_amount_usdc,
+       c.ends_at,
+       c.gallery_opted_in_at::text                              AS gallery_opted_in_at,
+       COUNT(gs.id) FILTER (WHERE gs.status = 'completed')::int AS completed_sessions,
+       COALESCE(ROUND(AVG(gs.total_score)::numeric, 2), 0)::float8 AS avg_score,
+       CASE WHEN COUNT(gs.id) = 0 THEN 0
+            ELSE ROUND(COUNT(gs.id) FILTER (WHERE gs.status = 'completed') * 100.0 / COUNT(gs.id), 2)::float8
+       END                                                       AS completion_rate_pct,
+       COUNT(DISTINCT gs.user_id)::int                          AS unique_participants
+     FROM challenges c
+     JOIN brands b ON b.id = c.brand_id
+     LEFT JOIN game_sessions gs ON gs.challenge_id = c.id
+     WHERE c.id = $1
+       AND c.is_gallery_template = TRUE
+       AND c.deleted_at IS NULL
+       AND b.deleted_at IS NULL
+     GROUP BY c.id, b.name, b.logo_url, b.primary_color, b.secondary_color`,
+    [id]
+  );
+  return result.rows[0] ?? null;
 }

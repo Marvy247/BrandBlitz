@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import axios from "axios";
 import {
   Dialog,
   DialogContent,
@@ -60,13 +61,14 @@ export function ReportModal({ challengeId, open, onOpenChange }: ReportModalProp
       const api = createApiClient();
       await api.post(`/challenges/${challengeId}/report`, {
         reason,
-        note: note.trim() || undefined,
+        // The API schema reads `details`; sending `note` is stripped silently (#823).
+        details: note.trim() || undefined,
       });
       lastSubmitRef.current = now;
       toast.success("Report submitted. Thank you for helping keep BrandBlitz safe.");
       onOpenChange(false);
-    } catch (err: any) {
-      if (err?.response?.status === 409) {
+    } catch (err: unknown) {
+      if (axios.isAxiosError(err) && err.response?.status === 409) {
         toast.error("You have already reported this challenge.");
         onOpenChange(false);
       } else {
@@ -83,9 +85,13 @@ export function ReportModal({ challengeId, open, onOpenChange }: ReportModalProp
         <DialogHeader>
           <DialogTitle>Report Challenge</DialogTitle>
           <DialogDescription>
-            Help us keep BrandBlitz safe. Select a reason for your report.
-            {" "}
-            <a href="/docs/guides/reporting-a-challenge" className="underline" target="_blank" rel="noopener noreferrer">
+            Help us keep BrandBlitz safe. Select a reason for your report.{" "}
+            <a
+              href="/docs/guides/reporting-a-challenge"
+              className="underline"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
               Learn more
             </a>
           </DialogDescription>
@@ -99,7 +105,7 @@ export function ReportModal({ challengeId, open, onOpenChange }: ReportModalProp
                   key={opt.value}
                   className={`flex cursor-pointer items-center gap-3 rounded-lg border px-4 py-3 text-sm transition-colors ${
                     reason === opt.value
-                      ? "border-[var(--primary)] bg-[var(--primary)]/5"
+                      ? "bg-[var(--primary)]/5 border-[var(--primary)]"
                       : "border-[var(--border)] hover:bg-[var(--muted)]"
                   }`}
                 >
@@ -118,9 +124,7 @@ export function ReportModal({ challengeId, open, onOpenChange }: ReportModalProp
                         : "border-[var(--muted-foreground)]"
                     }`}
                   >
-                    {reason === opt.value && (
-                      <span className="h-2 w-2 rounded-full bg-white" />
-                    )}
+                    {reason === opt.value && <span className="h-2 w-2 rounded-full bg-white" />}
                   </span>
                   {opt.label}
                 </label>
@@ -128,7 +132,10 @@ export function ReportModal({ challengeId, open, onOpenChange }: ReportModalProp
             </div>
 
             <div className="mt-4">
-              <label htmlFor="report-note" className="mb-1 block text-sm font-medium text-[var(--foreground)]">
+              <label
+                htmlFor="report-note"
+                className="mb-1 block text-sm font-medium text-[var(--foreground)]"
+              >
                 Additional details (optional)
               </label>
               <textarea
@@ -139,9 +146,12 @@ export function ReportModal({ challengeId, open, onOpenChange }: ReportModalProp
                 }}
                 placeholder="Provide any extra context..."
                 rows={3}
+                aria-describedby="report-note-counter"
                 className="w-full resize-none rounded-md border border-[var(--input)] bg-[var(--background)] px-3 py-2 text-sm placeholder:text-[var(--muted-foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
               />
               <p
+                id="report-note-counter"
+                aria-live={isNearLimit ? "polite" : "off"}
                 className={`mt-1 text-right text-xs transition-colors ${
                   isAtLimit
                     ? "font-semibold text-red-600"
@@ -156,7 +166,12 @@ export function ReportModal({ challengeId, open, onOpenChange }: ReportModalProp
           </fieldset>
 
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={submitting}>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => onOpenChange(false)}
+              disabled={submitting}
+            >
               Cancel
             </Button>
             <Button type="submit" variant="destructive" disabled={!canSubmit}>
