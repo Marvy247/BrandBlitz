@@ -842,7 +842,13 @@ router.post("/:id/questions/:questionId/regenerate", authenticate, async (req, r
     id: string;
     challenge_id: string;
     round: 1 | 2 | 3;
-  }>("SELECT id, challenge_id, round FROM challenge_questions WHERE id = $1", [questionId]);
+  }>(
+    `SELECT cq.id, cq.challenge_id, cq.round
+       FROM challenge_questions cq
+       JOIN challenges c ON c.id = cq.challenge_id
+      WHERE cq.id = $1 AND c.brand_id = $2`,
+    [questionId, brand.id]
+  );
   const existing = allQuestions.rows[0];
   if (!existing) throw createError("Question not found", 404);
 
@@ -862,15 +868,29 @@ router.post("/:id/questions/:questionId/regenerate", authenticate, async (req, r
   res.json({ question: inserted });
 });
 
+async function setQuestionApproval(
+  questionId: string,
+  brandId: string,
+  approved: boolean
+): Promise<void> {
+  const result = await query(
+    `UPDATE challenge_questions cq
+        SET approved = $3
+       FROM challenges c
+      WHERE cq.id = $1 AND c.id = cq.challenge_id AND c.brand_id = $2`,
+    [questionId, brandId, approved]
+  );
+  if (!result.rowCount) throw createError("Question not found", 404);
+}
+
 /**
  * POST /brands/:id/questions/:questionId/approve
  * Mark a question as approved.
  */
 router.post("/:id/questions/:questionId/approve", authenticate, async (req, res) => {
-  await assertBrandRole(req.params.id, req.user!.sub, req.user?.email, "editor");
+  const { brand } = await assertBrandRole(req.params.id, req.user!.sub, req.user?.email, "editor");
 
-  const { questionId } = req.params;
-  await query("UPDATE challenge_questions SET approved = true WHERE id = $1", [questionId]);
+  await setQuestionApproval(String(req.params.questionId), brand.id, true);
   res.json({ success: true });
 });
 
@@ -879,10 +899,9 @@ router.post("/:id/questions/:questionId/approve", authenticate, async (req, res)
  * Mark a question as flagged for regeneration.
  */
 router.post("/:id/questions/:questionId/flag", authenticate, async (req, res) => {
-  await assertBrandRole(req.params.id, req.user!.sub, req.user?.email, "editor");
+  const { brand } = await assertBrandRole(req.params.id, req.user!.sub, req.user?.email, "editor");
 
-  const { questionId } = req.params;
-  await query("UPDATE challenge_questions SET approved = false WHERE id = $1", [questionId]);
+  await setQuestionApproval(String(req.params.questionId), brand.id, false);
   res.json({ success: true });
 });
 
