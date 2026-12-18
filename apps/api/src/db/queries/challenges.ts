@@ -1,4 +1,5 @@
 import { query } from "../index";
+import { redis } from "../../lib/redis";
 import type { QueryResult, QueryResultRow } from "pg";
 import { usdcToStroops } from "../../lib/usdc";
 import { encodeCursor, buildCursorWhereSimple, decodeCursorSafe } from "../pagination";
@@ -536,6 +537,10 @@ export async function activateChallengeFromDeposit(id: string, depositTx: string
   return (result.rowCount ?? 0) > 0;
 }
 
+export function challengeDetailCacheKey(id: string): string {
+  return `challenge:detail:${id}`;
+}
+
 export async function updateChallengeStatus(
   id: string,
   status: ChallengeStatus,
@@ -555,6 +560,14 @@ export async function updateChallengeStatus(
     ]);
   } else {
     await query("UPDATE challenges SET status = $1 WHERE id = $2", [status, id]);
+  }
+
+  // Drop the cached GET /challenges/:id payload so the new status is visible
+  // immediately instead of after the 60s TTL (#721). Never fails the update.
+  try {
+    await redis.del(challengeDetailCacheKey(id));
+  } catch {
+    // cache invalidation is best-effort
   }
 
   try {

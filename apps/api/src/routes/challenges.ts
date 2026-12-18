@@ -13,6 +13,7 @@ import {
   getChallengeQuestions,
   optChallengeIntoGallery,
   optChallengeOutOfGallery,
+  challengeDetailCacheKey,
   type ActiveChallengesSort,
 } from "../db/queries/challenges";
 import { getBrandById } from "../db/queries/brands";
@@ -58,10 +59,6 @@ type ChallengeDetailPayload = {
     : never;
   questions: Array<Record<string, unknown>>;
 };
-
-function challengeDetailCacheKey(id: string): string {
-  return `challenge:detail:${id}`;
-}
 
 function createEtag(payload: unknown): string {
   const hash = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
