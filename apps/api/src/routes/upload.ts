@@ -15,6 +15,7 @@ import { uploadLimiter } from "../middleware/rate-limit";
 import { createError } from "../middleware/error";
 import { logger } from "../lib/logger";
 import { query } from "../db/index";
+import { getBrandMemberRole, hasRequiredBrandRole } from "../db/queries/brand-members";
 
 /** Redis key that proves a user owns a pending upload. TTL must outlive the
  *  presign window plus the verify-retry window (~1.7 s × 3), so it is anchored
@@ -265,6 +266,29 @@ router.delete("/abort", authenticate, async (req, res) => {
   res.status(204).end();
 });
 
+async function assertOwnsResource(
+  resourceType: "brand-logo" | "challenge-asset" | "user-avatar",
+  resourceId: string,
+  userId: string,
+  userEmail?: string
+): Promise<void> {
+  let brandId: string | undefined;
+  if (resourceType === "user-avatar") {
+    if (resourceId !== userId) throw createError("Forbidden", 403);
+    return;
+  } else if (resourceType === "brand-logo") {
+    brandId = resourceId;
+  } else {
+    const result = await query<{ brand_id: string }>(
+      "SELECT brand_id FROM challenges WHERE id = $1",
+      [resourceId]
+    );
+    brandId = result.rows[0]?.brand_id;
+  }
+  const role = brandId ? await getBrandMemberRole(brandId, userId, userEmail) : null;
+  if (!role || !hasRequiredBrandRole(role, "editor")) throw createError("Forbidden", 403);
+}
+
 /**
  * POST /upload/complete
  * Finalizes an upload by verifying S3 object existence, enqueuing optimization,
@@ -286,6 +310,8 @@ router.post("/complete", authenticate, async (req, res) => {
   if (!owned) {
     throw createError("Upload not found or not owned by user", 403);
   }
+
+  await assertOwnsResource(resourceType, resourceId, req.user!.sub, req.user?.email);
 
   const bucket =
     uploadId.startsWith("logos/") ||

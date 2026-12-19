@@ -34,6 +34,7 @@ import { notifyOvertakenParticipants } from "../services/rank-overtaken";
 import { WARMUP_MIN_SECONDS } from "@brandblitz/stellar";
 import { tokenRevocationKey, tokenTtlSeconds } from "../middleware/authenticate";
 import { revalidateLeaderboard } from "../lib/revalidate";
+import { invalidateLeaderboardCache } from "../lib/cache-tags";
 import { query } from "../db/index";
 
 const router = Router();
@@ -366,10 +367,7 @@ router.post("/:challengeId/answer/:round", authenticate, validateReactionTime, a
         });
 
         // Invalidate Redis leaderboard cache
-        const keys = await redis.keys("leaderboard:*");
-        if (keys.length > 0) {
-          await redis.del(...keys);
-        }
+        await invalidateLeaderboardCache();
         await revalidateLeaderboard().catch(() => {});
 
         // Notify any participants that were overtaken by this score (fire-and-forget)

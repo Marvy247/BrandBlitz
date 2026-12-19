@@ -2,14 +2,18 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import request from "supertest";
 
-const store = new Map<string, string>();
-const mockSend = vi.fn();
-const mockGetSignedUrl = vi.fn();
-const mockQuery = vi.fn();
+const { store, mockSend, mockGetSignedUrl, mockQuery, mockGetBrandMemberRole, auth } = vi.hoisted(() => ({
+  store: new Map<string, string>(),
+  mockSend: vi.fn(),
+  mockGetSignedUrl: vi.fn(),
+  mockQuery: vi.fn(),
+  mockGetBrandMemberRole: vi.fn(),
+  auth: { sub: "user-1" },
+}));
 
 vi.mock("../middleware/authenticate", () => ({
   authenticate: (req: any, _res: any, next: any) => {
-    req.user = { sub: "user-1", email: "u@example.com" };
+    req.user = { sub: auth.sub, email: "u@example.com" };
     next();
   },
   optionalAuth: (_req: any, _res: any, next: any) => next(),
@@ -33,6 +37,10 @@ vi.mock("../lib/redis", () => ({
   },
 }));
 vi.mock("../db/index", () => ({ query: mockQuery }));
+vi.mock("../db/queries/brand-members", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../db/queries/brand-members")>()),
+  getBrandMemberRole: mockGetBrandMemberRole,
+}));
 
 import { errorHandler } from "../middleware/error";
 
@@ -52,6 +60,10 @@ beforeEach(() => {
   store.clear();
   mockSend.mockReset();
   mockQuery.mockReset();
+  mockQuery.mockResolvedValue({ rows: [], rowCount: 1 });
+  mockGetBrandMemberRole.mockReset();
+  mockGetBrandMemberRole.mockResolvedValue("owner");
+  auth.sub = "user-1";
   mockGetSignedUrl.mockResolvedValue("https://signed");
   mockSend.mockImplementation(async (cmd: any) => {
     const name = cmd.constructor.name;
@@ -107,5 +119,90 @@ describe("upload presign -> verify -> complete", () => {
       .post("/upload/complete")
       .send({ uploadId: key, resourceType: "brand-logo", resourceId: RESOURCE_ID })
       .expect(403);
+  });
+});
+
+describe("upload complete resource ownership (#718)", () => {
+  const OTHER_ID = "22222222-2222-4222-8222-222222222222";
+
+  function updates() {
+    return mockQuery.mock.calls.filter(([sql]) => String(sql).startsWith("UPDATE"));
+  }
+
+  it("rejects overwriting another user's avatar", async () => {
+    const key = await presign();
+    await request(app)
+      .post("/upload/complete")
+      .send({ uploadId: key, resourceType: "user-avatar", resourceId: OTHER_ID })
+      .expect(403);
+    expect(updates()).toHaveLength(0);
+  });
+
+  it("rejects a brand logo for a brand the caller cannot edit", async () => {
+    mockGetBrandMemberRole.mockResolvedValue(null);
+    const key = await presign();
+    await request(app)
+      .post("/upload/complete")
+      .send({ uploadId: key, resourceType: "brand-logo", resourceId: OTHER_ID })
+      .expect(403);
+    expect(mockGetBrandMemberRole).toHaveBeenCalledWith(OTHER_ID, "user-1", "u@example.com");
+    expect(updates()).toHaveLength(0);
+  });
+
+  it("rejects a brand logo when the caller is only a viewer", async () => {
+    mockGetBrandMemberRole.mockResolvedValue("viewer");
+    const key = await presign();
+    await request(app)
+      .post("/upload/complete")
+      .send({ uploadId: key, resourceType: "brand-logo", resourceId: OTHER_ID })
+      .expect(403);
+    expect(updates()).toHaveLength(0);
+  });
+
+  it("rejects a challenge asset for a challenge on another brand", async () => {
+    mockQuery.mockResolvedValueOnce({ rows: [{ brand_id: "brand-b" }], rowCount: 1 });
+    mockGetBrandMemberRole.mockResolvedValue(null);
+    const key = await presign();
+    await request(app)
+      .post("/upload/complete")
+      .send({ uploadId: key, resourceType: "challenge-asset", resourceId: OTHER_ID })
+      .expect(403);
+    expect(mockGetBrandMemberRole).toHaveBeenCalledWith("brand-b", "user-1", "u@example.com");
+    expect(updates()).toHaveLength(0);
+  });
+
+  it("rejects a challenge asset for a challenge that does not exist", async () => {
+    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+    const key = await presign();
+    await request(app)
+      .post("/upload/complete")
+      .send({ uploadId: key, resourceType: "challenge-asset", resourceId: OTHER_ID })
+      .expect(403);
+    expect(updates()).toHaveLength(0);
+  });
+
+  it("still lets a user update their own avatar", async () => {
+    auth.sub = RESOURCE_ID;
+    const key = await presign();
+    await request(app)
+      .post("/upload/complete")
+      .send({ uploadId: key, resourceType: "user-avatar", resourceId: RESOURCE_ID })
+      .expect(200);
+    expect(updates()).toEqual([
+      ["UPDATE users SET avatar_url = $1 WHERE id = $2", [expect.any(String), RESOURCE_ID]],
+    ]);
+  });
+
+  it("still lets a brand editor update a challenge asset on their brand", async () => {
+    mockQuery.mockResolvedValueOnce({ rows: [{ brand_id: "brand-a" }], rowCount: 1 });
+    mockGetBrandMemberRole.mockResolvedValue("editor");
+    const key = await presign();
+    await request(app)
+      .post("/upload/complete")
+      .send({ uploadId: key, resourceType: "challenge-asset", resourceId: OTHER_ID })
+      .expect(200);
+    expect(updates()).toEqual([
+      ["UPDATE challenges SET asset_url = $1 WHERE id = $2", [expect.any(String), OTHER_ID]],
+    ]);
   });
 });
