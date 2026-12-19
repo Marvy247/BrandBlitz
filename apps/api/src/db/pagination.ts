@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { logger } from "../lib/logger";
 
 export interface CursorValue {
   values: Record<string, unknown>;
@@ -13,12 +14,17 @@ export function decodeCursor(cursor: string, expectedKeys: string[]): Record<str
   try {
     const json = Buffer.from(cursor, "base64url").toString("utf8");
     parsed = JSON.parse(json);
-  } catch {
+  } catch (error) {
+    logger.debug("Invalid cursor format", {
+      expectedKeys,
+      error: error instanceof Error ? error.message : String(error),
+    });
     throw new Error("Invalid cursor format");
   }
 
   for (const key of expectedKeys) {
     if (!(key in parsed)) {
+      logger.debug("Cursor is missing a required key", { expectedKeys, key });
       throw new Error(`Cursor missing required key: ${key}`);
     }
   }
@@ -33,7 +39,11 @@ export function decodeCursorSafe(
   if (!cursor) return null;
   try {
     return decodeCursor(cursor, expectedKeys);
-  } catch {
+  } catch (error) {
+    logger.debug("Failed to decode cursor; ignoring cursor", {
+      expectedKeys,
+      error: error instanceof Error ? error.message : String(error),
+    });
     return null;
   }
 }

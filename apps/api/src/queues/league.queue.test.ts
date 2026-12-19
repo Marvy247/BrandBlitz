@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   queueAdd: vi.fn(),
   queueGetRepeatableJobs: vi.fn(),
   queueRemoveRepeatableByKey: vi.fn(),
+  loggerWarn: vi.fn(),
+  metricsInc: vi.fn(),
 }));
 
 vi.mock("../lib/redis", () => ({
@@ -14,6 +16,14 @@ vi.mock("../lib/redis", () => ({
 
 vi.mock("../db/queries/config", () => ({
   getConfig: mocks.getConfig,
+}));
+
+vi.mock("../lib/logger", () => ({
+  logger: { warn: mocks.loggerWarn, info: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}));
+
+vi.mock("../lib/metrics", () => ({
+  metrics: { inc: mocks.metricsInc },
 }));
 
 // Mock the Queue class
@@ -96,12 +106,12 @@ describe("league queue configurable schedule", () => {
     expect(mocks.queueRemoveRepeatableByKey).toHaveBeenCalledWith("old-start-key");
   });
 
-  it("falls back to defaults when config read fails", async () => {
+  it("falls back to defaults and logs when config read fails", async () => {
     mocks.getConfig.mockRejectedValue(new Error("Redis unavailable"));
 
     await ensureLeagueRepeatableJobs();
 
-    // Should still succeed with defaults
+    // Should still succeed end to end with defaults
     expect(mocks.queueAdd).toHaveBeenCalledWith(
       "finalize-week",
       {},
@@ -109,6 +119,37 @@ describe("league queue configurable schedule", () => {
         repeat: { pattern: "59 23 * * 0", tz: "UTC" },
       })
     );
+    expect(mocks.queueAdd).toHaveBeenCalledWith(
+      "start-week",
+      {},
+      expect.objectContaining({
+        repeat: { pattern: "0 0 * * 1", tz: "UTC" },
+      })
+    );
+    expect(mocks.loggerWarn).toHaveBeenCalledWith(
+      "Failed to read league cron config; using fallback schedule",
+      expect.objectContaining({
+        key: "league_cron_finalize",
+        fallback: "59 23 * * 0",
+        error: "Redis unavailable",
+      })
+    );
+    expect(mocks.loggerWarn).toHaveBeenCalledWith(
+      "Failed to read league cron config; using fallback schedule",
+      expect.objectContaining({
+        key: "league_cron_start",
+        fallback: "0 0 * * 1",
+        error: "Redis unavailable",
+      })
+    );
+    expect(mocks.metricsInc).toHaveBeenCalledWith("league.cron_fallback_total", {
+      key: "league_cron_finalize",
+      reason: "config_read_error",
+    });
+    expect(mocks.metricsInc).toHaveBeenCalledWith("league.cron_fallback_total", {
+      key: "league_cron_start",
+      reason: "config_read_error",
+    });
   });
 
   it("allows runtime schedule updates without redeployment", async () => {

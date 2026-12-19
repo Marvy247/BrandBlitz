@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "crypto";
 import { config } from "./config";
 import { logger } from "./logger";
+import { logger } from "./logger";
 
 let missingKeyWarned = false;
 
@@ -39,7 +40,11 @@ export function verifySessionHmac(
   if (!expected) return false;
   try {
     return timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(storedHmac, "hex"));
-  } catch {
+  } catch (error) {
+    logger.warn("Session HMAC comparison failed", {
+      sessionId,
+      error: error instanceof Error ? error.message : String(error),
+    });
     return false;
   }
 }

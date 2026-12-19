@@ -60,8 +60,11 @@ export function startRedisEvictionMonitor(intervalMs = 60_000): NodeJS.Timeout {
           total,
         });
       }
-    } catch {
-      // Non-fatal — connection errors are already logged by the error handler.
+    } catch (error) {
+      // Non-fatal — connection errors are also logged by the error handler.
+      logger.warn("Failed to read Redis eviction stats", {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }, intervalMs);
 }

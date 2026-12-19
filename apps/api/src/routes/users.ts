@@ -50,6 +50,25 @@ import {
 
 const router: Router = Router();
 
+async function loadStreakOrNull<T>(
+  context: string,
+  userId: string,
+  load: () => Promise<T>
+): Promise<T | null> {
+  try {
+    return await load();
+  } catch (err) {
+    if (err instanceof Error && err.message === "User not found") {
+      return null;
+    }
+    logger.error(`Failed to load streak (${context})`, {
+      userId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    throw err;
+  }
+}
+
 const UserReportSchema = z
   .object({
     reason: z.enum(["harassment", "spam", "impersonation", "other"]),
@@ -430,7 +449,9 @@ router.patch("/me/preferences", authenticate, async (req, res) => {
 });
 
 router.get("/me/streak", authenticate, async (req, res) => {
-  const streak = await getStreakDetail(req.user!.sub).catch(() => null);
+  const streak = await loadStreakOrNull("GET /users/me/streak", req.user!.sub, () =>
+    getStreakDetail(req.user!.sub)
+  );
   if (!streak) throw createError("User not found", 404);
 
   res.json(streak);
@@ -517,7 +538,7 @@ router.get("/:id/streak", authenticate, async (req, res) => {
   const { id } = z.object({ id: z.string() }).parse(req.params);
   if (id !== req.user!.sub) throw createError("Forbidden", 403, "FORBIDDEN");
 
-  const streak = await getStreak(id).catch(() => null);
+  const streak = await loadStreakOrNull("GET /users/:id/streak", id, () => getStreak(id));
   if (!streak) throw createError("User not found", 404);
 
   res.json({

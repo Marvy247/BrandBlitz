@@ -15,6 +15,7 @@
 import type { Event, EventHint } from "@sentry/node";
 
 import { config } from "./config";
+import { logger } from "./logger";
 
 // Fields in request bodies that must never appear in Sentry events.
 const SCRUBBED_BODY_KEYS = new Set([
@@ -66,8 +67,12 @@ async function getSentry(): Promise<typeof import("@sentry/node") | undefined> {
   if (_sentry !== undefined) return _sentry;
   try {
     _sentry = await import("@sentry/node");
-  } catch {
+  } catch (error) {
     _sentry = undefined;
+    // Use the local logger, not Sentry, so a Sentry failure cannot recurse.
+    logger.debug("Failed to load @sentry/node module", {
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
   return _sentry;
 }

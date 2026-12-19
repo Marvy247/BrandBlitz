@@ -35,6 +35,7 @@ import { WARMUP_MIN_SECONDS } from "@brandblitz/stellar";
 import { tokenRevocationKey, tokenTtlSeconds } from "../middleware/authenticate";
 import { revalidateLeaderboard } from "../lib/revalidate";
 import { invalidateLeaderboardCache } from "../lib/cache-tags";
+import { logger } from "../lib/logger";
 import { query } from "../db/index";
 
 const router = Router();
@@ -368,7 +369,13 @@ router.post("/:challengeId/answer/:round", authenticate, validateReactionTime, a
 
         // Invalidate Redis leaderboard cache
         await invalidateLeaderboardCache();
-        await revalidateLeaderboard().catch(() => {});
+        await revalidateLeaderboard().catch((error) => {
+          logger.warn("Leaderboard revalidation failed after session completion", {
+            challengeId: completed.challenge_id,
+            sessionId: completed.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
 
         // Notify any participants that were overtaken by this score (fire-and-forget)
         void notifyOvertakenParticipants(

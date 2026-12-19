@@ -17,6 +17,7 @@ import { CursorQuerySchema } from "../db/pagination";
 import { createError } from "../middleware/error";
 import { optionalAuth } from "../middleware/authenticate";
 import { getChallengeTeamLeaderboard } from "../db/queries/challenge-teams";
+import { logger } from "../lib/logger";
 
 const router = Router();
 
@@ -133,15 +134,25 @@ router.get("/stream", async (req, res) => {
   };
 
   const heartbeat = setInterval(() => res.write(`:keep-alive\n\n`), 15_000);
+  const logContext = { challengeId: challengeId ?? "global", intervalMs };
 
   try {
     await sendSnapshot();
-  } catch {
-    // ignore initial snapshot error; clients will fall back to polling
+  } catch (error) {
+    // Keep the stream open on initial snapshot errors; clients fall back to polling.
+    logger.warn("Leaderboard SSE initial snapshot failed", {
+      ...logContext,
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
 
   const timer = setInterval(() => {
-    sendSnapshot().catch(() => {});
+    sendSnapshot().catch((error) => {
+      logger.warn("Leaderboard SSE snapshot failed", {
+        ...logContext,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }, intervalMs);
 
   req.on("close", () => {

@@ -27,6 +27,8 @@ var mockMarkOnboardingCompleted = vi.fn();
 var mockRemovePushSubscription = vi.fn();
 var mockIsWebPushConfigured = vi.fn(() => true);
 var mockGetWebPushPublicKey = vi.fn((): string | null => "test-vapid-public-key");
+var mockLoggerError = vi.fn();
+var mockLoggerWarn = vi.fn();
 
 vi.mock("../db", () => ({
   // Delegate lazily: vitest hoists mock factories above the `var`
@@ -78,6 +80,15 @@ vi.mock("../lib/redis", () => ({
     get: mockRedisGet,
     set: mockRedisSet,
     del: mockRedisDel,
+  },
+}));
+
+vi.mock("../lib/logger", () => ({
+  logger: {
+    error: (...args: unknown[]) => mockLoggerError(...args),
+    warn: (...args: unknown[]) => mockLoggerWarn(...args),
+    info: vi.fn(),
+    debug: vi.fn(),
   },
 }));
 
@@ -175,7 +186,10 @@ beforeEach(() => {
   mockRedisSet.mockReset();
   mockRedisDel.mockReset();
   mockGetStreak.mockReset();
+  mockGetStreakDetail.mockReset();
   mockRepairStreak.mockReset();
+  mockLoggerError.mockReset();
+  mockLoggerWarn.mockReset();
   mockMarkOnboardingCompleted.mockReset();
 });
 
@@ -215,7 +229,59 @@ describe("users routes integration", () => {
       },
       streak_frozen: false,
     });
-    expect(mockGetStreakDetail).toHaveBeenCalledWith(userId);
+        expect(mockGetStreakDetail).toHaveBeenCalledWith(userId);
+  });
+
+  it("GET /users/me/streak returns 404 when the user does not exist", async () => {
+    mockGetStreakDetail.mockRejectedValue(new Error("User not found"));
+
+    const response = await request(app)
+      .get("/users/me/streak")
+      .set("Authorization", `Bearer ${authToken()}`);
+
+    expect(response.status).toBe(404);
+    expect(response.body.error).toBe("User not found");
+    expect(mockLoggerError).not.toHaveBeenCalled();
+  });
+
+  it("GET /users/me/streak logs a DB error and returns 500 instead of 404", async () => {
+    mockGetStreakDetail.mockRejectedValue(new Error("DB connection lost"));
+
+    const response = await request(app)
+      .get("/users/me/streak")
+      .set("Authorization", `Bearer ${authToken()}`);
+
+    expect(response.status).toBe(500);
+    expect(mockLoggerError).toHaveBeenCalledWith(
+      expect.stringContaining("Failed to load streak"),
+      expect.objectContaining({ userId, error: "DB connection lost" })
+    );
+  });
+
+  it("GET /users/:id/streak logs a DB error and returns 500 instead of 404", async () => {
+    mockGetStreak.mockRejectedValue(new Error("DB connection lost"));
+
+    const response = await request(app)
+      .get(`/users/${userId}/streak`)
+      .set("Authorization", `Bearer ${authToken()}`);
+
+    expect(response.status).toBe(500);
+    expect(mockLoggerError).toHaveBeenCalledWith(
+      expect.stringContaining("Failed to load streak"),
+      expect.objectContaining({ userId, error: "DB connection lost" })
+    );
+  });
+
+  it("GET /users/:id/streak returns 404 when the user does not exist", async () => {
+    mockGetStreak.mockRejectedValue(new Error("User not found"));
+
+    const response = await request(app)
+      .get(`/users/${userId}/streak`)
+      .set("Authorization", `Bearer ${authToken()}`);
+
+    expect(response.status).toBe(404);
+    expect(response.body.error).toBe("User not found");
+    expect(mockLoggerError).not.toHaveBeenCalled();
   });
 
   it("POST /users/streaks/repair repairs an eligible streak", async () => {

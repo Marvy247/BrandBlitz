@@ -1,6 +1,8 @@
 import { Queue, type JobsOptions } from "bullmq";
 import { redis } from "../lib/redis";
 import { getConfig } from "../db/queries/config";
+import { logger } from "../lib/logger";
+import { metrics } from "../lib/metrics";
 
 export const leagueJobOptions = {
   attempts: 2,
@@ -23,8 +25,15 @@ async function getLeagueCronSchedule(key: string, fallback: string): Promise<str
     if (config && typeof config.cron === "string") {
       return config.cron;
     }
+    metrics.inc("league.cron_fallback_total", { key, reason: "not_configured" });
   } catch (error) {
-    // Fall back to default if config read fails
+    const message = error instanceof Error ? error.message : String(error);
+    logger.warn("Failed to read league cron config; using fallback schedule", {
+      key,
+      fallback,
+      error: message,
+    });
+    metrics.inc("league.cron_fallback_total", { key, reason: "config_read_error" });
   }
   return fallback;
 }
