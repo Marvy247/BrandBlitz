@@ -896,23 +896,34 @@ router.post("/", authenticate, async (req, res) => {
 
   let logoUrl: string | undefined;
   const productImageKeys: string[] = [];
+  const optimizedKeys: string[] = []; // Track successful optimizations for cleanup (Issue #731)
 
   // Optimize uploaded images server-side (converts to WebP, resizes)
   try {
     if (body.logoKey) {
       const optimizedKey = await optimizeImage(body.logoKey, "brand-logo");
+      optimizedKeys.push(optimizedKey);
       const { getPublicUrl, BUCKETS } = await import("@brandblitz/storage");
       logoUrl = getPublicUrl(BUCKETS.BRAND_ASSETS, optimizedKey);
     }
     if (body.productImage1Key) {
       const optimizedKey = await optimizeImage(body.productImage1Key, "product-image");
+      optimizedKeys.push(optimizedKey);
       productImageKeys.push(optimizedKey);
     }
     if (body.productImage2Key) {
       const optimizedKey = await optimizeImage(body.productImage2Key, "product-image");
+      optimizedKeys.push(optimizedKey);
       productImageKeys.push(optimizedKey);
     }
   } catch (error) {
+    // Clean up any successfully optimized objects before aborting (Issue #731)
+    if (optimizedKeys.length > 0) {
+      const { deleteObject, BUCKETS } = await import("@brandblitz/storage");
+      await Promise.allSettled(
+        optimizedKeys.map((key) => deleteObject(BUCKETS.BRAND_ASSETS, key))
+      );
+    }
     if (error instanceof StorageError || (error as any).name === "StorageError") {
       console.error(
         `[api] Image optimization failed for body key. Reason: ${(error as Error).message}`
