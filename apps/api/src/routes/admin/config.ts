@@ -4,6 +4,7 @@ import { authenticate } from "../../middleware/authenticate";
 import { requireAdmin } from "../../middleware/require-admin";
 import { createError } from "../../middleware/error";
 import { getConfig, getConfigRow, setConfig } from "../../db/queries/config";
+import { flushAntiCheatThresholdsCache } from "../../middleware/anti-cheat";
 
 const router = Router();
 
@@ -12,10 +13,10 @@ router.use(requireAdmin);
 
 const KnownConfigSchema = z.discriminatedUnion("key", [
   z.object({
-    key: z.literal("anti_cheat"),
+    key: z.literal("anti_cheat.thresholds"),
     value: z.object({
-      maxSpeedBonusMs: z.number().optional(),
-      minReactionTimeMs: z.number().optional(),
+      min_human_reaction_ms: z.number().optional(),
+      max_human_reaction_ms: z.number().optional(),
     }),
   }),
   z.object({
@@ -67,6 +68,12 @@ router.patch("/:key", async (req, res) => {
   const validated = KnownConfigSchema.parse({ key, value });
 
   await setConfig(key, validated.value, req.user!.sub);
+  
+  // Bust the cache when anti-cheat thresholds are updated
+  if (key === "anti_cheat.thresholds") {
+    await flushAntiCheatThresholdsCache();
+  }
+  
   const updated = await getConfig(key);
   res.json({ key, value: updated });
 });

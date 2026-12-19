@@ -223,14 +223,19 @@ router.get("/tags", async (_req, res) => {
  * For pending_deposit challenges, includes confirmation count and requirement.
  */
 router.get("/:id", optionalAuth, async (req, res) => {
-  const cacheKey = challengeDetailCacheKey(req.params.id);
+  const paramsResult = ChallengeIdParamSchema.safeParse(req.params);
+  if (!paramsResult.success) {
+    throw createError("Invalid challenge id", 400, "INVALID_CHALLENGE_ID");
+  }
+  
+  const cacheKey = challengeDetailCacheKey(paramsResult.data.id);
   const cachedDetail = await redis.get(cacheKey);
   let payload: ChallengeDetailPayload;
 
   if (cachedDetail !== null) {
     payload = JSON.parse(cachedDetail) as ChallengeDetailPayload;
   } else {
-    const challenge = await getChallengeByIdAny(req.params.id);
+    const challenge = await getChallengeByIdAny(paramsResult.data.id);
     if (!challenge) throw createError("Challenge not found", 404);
 
     // Return questions without correct_answer and correct_option fields
@@ -265,7 +270,12 @@ type ChallengeStatsRow = {
 
 /** GET /challenges/:id/stats — aggregate performance metrics for brand owners and admins. */
 router.get("/:id/stats", authenticate, async (req, res) => {
-  const challenge = await getChallengeByIdAny(req.params.id);
+  const paramsResult = ChallengeIdParamSchema.safeParse(req.params);
+  if (!paramsResult.success) {
+    throw createError("Invalid challenge id", 400, "INVALID_CHALLENGE_ID");
+  }
+  
+  const challenge = await getChallengeByIdAny(paramsResult.data.id);
   if (!challenge) throw createError("Challenge not found", 404);
 
   if (req.user?.role !== "admin") {
@@ -384,7 +394,12 @@ router.get("/:id/session", authenticate, async (req, res) => {
  * Paginated leaderboard for a challenge. Supports keyset cursor pagination.
  */
 router.get("/:id/leaderboard", optionalAuth, async (req, res) => {
-  const challenge = await getChallengeByIdAny(req.params.id);
+  const paramsResult = ChallengeIdParamSchema.safeParse(req.params);
+  if (!paramsResult.success) {
+    throw createError("Invalid challenge id", 400, "INVALID_CHALLENGE_ID");
+  }
+  
+  const challenge = await getChallengeByIdAny(paramsResult.data.id);
   if (!challenge) throw createError("Challenge not found", 404);
 
   const sortBy = parseLeaderboardSort(req.query);
@@ -426,7 +441,11 @@ router.get("/:id/leaderboard", optionalAuth, async (req, res) => {
  * Returns 404 if requester is not the brand owner.
  */
 router.get("/:id/deposit-info", authenticate, async (req, res) => {
-  const challenge = await getChallengeByIdAny(req.params.id);
+  const paramsResult = ChallengeIdParamSchema.safeParse(req.params);
+  if (!paramsResult.success) {
+    throw createError("Invalid challenge id", 400, "INVALID_CHALLENGE_ID");
+  }
+  const challenge = await getChallengeByIdAny(paramsResult.data.id);
   if (!challenge) throw createError("Challenge not found", 404);
 
   // Verify requester is the brand owner
